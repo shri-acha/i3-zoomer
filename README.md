@@ -11,7 +11,7 @@ Needs Xorg 21.1+ (XInput 2.4 gestures), a libinput touchpad, and no other compos
 
 ## Install
 
-Download `izoom-x86_64-linux` from the [latest release](../../releases/latest). It's a fully static
+Download `izoom-x86_64-linux` from the [latest release](https://github.com/shri-acha/i3-zoomer/releases/latest). It's a fully static
 binary, so it runs on any x86_64 Linux with an X server, no libraries needed:
 
 ```sh
