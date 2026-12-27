@@ -57,6 +57,7 @@ exec --no-startup-id i3-zoomer
 |---|---|
 | pinch out | zoom in around the pointer (up to 16×) |
 | pinch in and release | zoom out; back to normal below ~1.1× |
+| `Esc` (while zoomed) | leave zoom immediately |
 | `pkill -USR1 i3-zoomer` | zoom in by 1.5× |
 | `pkill -USR2 i3-zoomer` | zoom out by 1.5× |
 
@@ -92,6 +93,7 @@ The view origin is `pointer × (1 − 1/zoom)`. As a result, the screen point un
 ## Limitations
 
 - **App pinch gestures:** i3-zoomer takes every touchpad pinch, so in-app pinch-zoom (in browsers, for example) doesn't work while it runs.
+- **Escape while zoomed:** Escape is taken by i3-zoomer while you're zoomed in, so it exits the zoom instead of reaching the app. When you're not zoomed, Escape works normally.
 - **Cursor size:** the cursor isn't magnified, only the content.
 - **Multi-monitor:** it's untested beyond a single screen; zooming covers the whole X screen.
 

@@ -16,6 +16,7 @@
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
 #include <X11/Xatom.h>
+#include <X11/keysym.h>
 #include <X11/extensions/Xrender.h>
 #include <X11/extensions/Xcomposite.h>
 #include <X11/extensions/Xdamage.h>
@@ -43,6 +44,7 @@
     "  -r fps   max redraw rate while zoomed (1-1000, default 60)\n" \
     "  -h       show this help\n" \
     "  -v       show version\n\n" \
+    "While zoomed, Escape leaves zoom.\n\n" \
     "signals:  SIGUSR1 zoom in, SIGUSR2 zoom out (bind to keys with pkill -USR1 i3-zoomer)\n"
 
 typedef struct {
@@ -62,6 +64,20 @@ static Win *wins; static int nwins, capw;
 static Picture wallpic, backpic, cowpic;   /* wallpic: root wallpaper pixmap, or 0 */
 static Pixmap backpix;
 static int zoomed, tree_dirty, need_redraw;
+static KeyCode esc_key;
+static int xcheck(void);
+
+/* While zoomed, Escape (with any modifiers) leaves zoom. Grabbed only while zoomed,
+ * so Escape works normally in apps the rest of the time. */
+static void esc_grab(int on) {
+    if (!esc_key) return;
+    if (on) {
+        XGrabKey(dpy, esc_key, AnyModifier, root, False, GrabModeAsync, GrabModeAsync);
+        if (xcheck()) fputs("i3-zoomer: warning: Escape is grabbed by another program\n", stderr);
+    } else {
+        XUngrabKey(dpy, esc_key, AnyModifier, root);
+    }
+}
 static double zoom = 1;
 
 static volatile sig_atomic_t sig_in, sig_out, sig_quit;
@@ -232,6 +248,7 @@ static void zoom_on(void) {
     XUngrabServer(dpy);
     XSync(dpy, False);
     need_redraw = 0;
+    esc_grab(1);
     alarm(WATCHDOG_SECS);
     return;
 
@@ -263,6 +280,7 @@ static void zoom_off(void) {
     XFreePixmap(dpy, backpix);
     wallpic = backpic = cowpic = 0; backpix = 0;
     cow = 0; zoomed = 0;
+    esc_grab(0);
     alarm(0);
     XSync(dpy, False);
 }
@@ -309,6 +327,9 @@ static void handle(XEvent *e, double *pinch_base) {
                 need_redraw = 1;
             }
         tree_dirty = 1;   /* may also be a restack */
+        break;
+    case KeyPress:
+        if (e->xkey.keycode == esc_key) zoom_off();
         break;
     case MapNotify: case UnmapNotify: case DestroyNotify: case ReparentNotify: case CirculateNotify:
         tree_dirty = 1;
@@ -374,6 +395,7 @@ int main(int argc, char **argv) {
         fputs("i3-zoomer: cannot grab touchpad pinch (another program holds it?)\n", stderr); return 1;
     }
     XSelectInput(dpy, root, SubstructureNotifyMask | StructureNotifyMask);
+    esc_key = XKeysymToKeycode(dpy, XK_Escape);
 
     struct sigaction sa = {.sa_handler = on_sig};
     sigaction(SIGUSR1, &sa, NULL); sigaction(SIGUSR2, &sa, NULL);
