@@ -9,10 +9,29 @@ Full-screen live zoom for X11 / i3, driven by touchpad pinch.
 
 Needs Xorg 21.1+ (XInput 2.4 gestures), a libinput touchpad, and no other compositor running.
 
-## Build
+## Install
+
+Download `izoom-x86_64-linux` from the [latest release](../../releases/latest). It's a fully static
+binary, so it runs on any x86_64 Linux with an X server, no libraries needed:
 
 ```sh
-nix-build          # -> ./result/bin/izoom
+chmod +x izoom-x86_64-linux && mv izoom-x86_64-linux ~/.local/bin/izoom
+```
+
+## Safety
+
+- If izoom exits or crashes, the X server drops its redirection and restores the normal screen.
+- A 2-second watchdog kills izoom if its render loop ever stalls while zoomed, so a hang can't freeze your screen.
+- Only one instance can run at a time, and it refuses to start if another program holds the pinch grab.
+- It won't zoom while another compositor is running. Instead of fighting that compositor, it prints an error.
+- It makes no network connections and writes no files.
+
+## Build
+
+
+```sh
+nix-build              # -> ./result/bin/izoom
+nix-build static.nix   # -> fully static release binary
 # or
 cc -O2 -o izoom izoom.c -lX11 -lXrender -lXi -lXcomposite -lXdamage -lXfixes
 ```

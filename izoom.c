@@ -8,6 +8,10 @@
  * When not zoomed, nothing is redirected and izoom sleeps in XNextEvent (0% CPU).
  *
  * Signals: USR1 zoom in, USR2 zoom out (for i3 key bindings), INT/TERM quit.
+ *
+ * Safety: if izoom dies for any reason, the X server drops its redirection and the
+ * normal screen comes back. A watchdog (SIGALRM) kills izoom if the render loop
+ * stalls while zoomed, so a hang can never leave you with a frozen screen.
  */
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
@@ -17,12 +21,15 @@
 #include <X11/extensions/Xfixes.h>
 #include <X11/extensions/shape.h>
 #include <X11/extensions/XInput2.h>
+#include <errno.h>
+#include <math.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 
 typedef struct {
     Window id;
@@ -47,7 +54,14 @@ static volatile sig_atomic_t sig_in, sig_out, sig_quit;
 static void on_sig(int s) {
     if (s == SIGUSR1) sig_in++; else if (s == SIGUSR2) sig_out++; else sig_quit = 1;
 }
-static int on_xerr(Display *d, XErrorEvent *e) { (void)d; (void)e; return 0; } /* windows vanish; ignore */
+/* Windows vanish between requests all the time; those errors are expected.
+ * We remember the last error so critical calls can be checked with xcheck(). */
+static int xerr_code;
+static int on_xerr(Display *d, XErrorEvent *e) { (void)d; xerr_code = e->error_code; return 0; }
+static int xcheck(void) { XSync(dpy, False); int c = xerr_code; xerr_code = 0; return c; }
+
+#define WATCHDOG_SECS 2
+static void on_alarm(int s) { (void)s; _exit(3); }   /* async-signal-safe; server restores screen */
 
 static double now(void) {
     struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
@@ -73,7 +87,11 @@ static void rebuild_tree(void) {
     Window r, p, *kids = NULL; unsigned n = 0;
     win_free_all();
     if (!XQueryTree(dpy, root, &r, &p, &kids, &n)) return;
-    if ((int)n > capw) { capw = n + 32; wins = realloc(wins, capw * sizeof *wins); }
+    if ((int)n > capw) {
+        Win *nw = realloc(wins, (n + 32) * sizeof *wins);
+        if (!nw) { XFree(kids); tree_dirty = 0; return; }
+        wins = nw; capw = n + 32;
+    }
     for (unsigned i = 0; i < n; i++) {
         if (kids[i] == cow) continue;
         XWindowAttributes a;
@@ -114,13 +132,16 @@ static void draw(int cx, int cy) {
         /* on-screen rect of this window after zoom; skip if not visible */
         int dx0 = (int)((w->x - ox) * zoom), dy0 = (int)((w->y - oy) * zoom);
         int dx1 = (int)((w->x + w->w - ox) * zoom) + 1, dy1 = (int)((w->y + w->h - oy) * zoom) + 1;
-        if (dx0 < 0) dx0 = 0; if (dy0 < 0) dy0 = 0;
-        if (dx1 > SW) dx1 = SW; if (dy1 > SH) dy1 = SH;
+        if (dx0 < 0) dx0 = 0;
+        if (dy0 < 0) dy0 = 0;
+        if (dx1 > SW) dx1 = SW;
+        if (dy1 > SH) dy1 = SH;
         if (dx0 >= dx1 || dy0 >= dy1) continue;
 
         if (!w->pic) {
+            if (!w->fmt) continue;
             w->pix = XCompositeNameWindowPixmap(dpy, w->id);
-            if (!w->pix || !w->fmt) continue;
+            if (!w->pix) continue;
             w->pic = XRenderCreatePicture(dpy, w->pix, w->fmt, 0, NULL);
             XRenderSetPictureFilter(dpy, w->pic, FilterNearest, NULL, 0);
         }
@@ -137,23 +158,37 @@ static void draw(int cx, int cy) {
 
 static void zoom_on(void) {
     if (zoomed) return;
+    int scr = DefaultScreen(dpy);
+    XRenderPictFormat *fmt = XRenderFindVisualFormat(dpy, DefaultVisual(dpy, scr));
+    if (!fmt) { fputs("izoom: no render format for default visual\n", stderr); zoom = 1; return; }
+
+    xcheck();
     XGrabServer(dpy);
     XCompositeRedirectSubwindows(dpy, root, CompositeRedirectManual);
+    if (xcheck()) {   /* usually BadAccess: another compositor is running */
+        XUngrabServer(dpy); XFlush(dpy);
+        fputs("izoom: cannot redirect windows (another compositor running?)\n", stderr);
+        zoom = 1; return;
+    }
     cow = XCompositeGetOverlayWindow(dpy, root);
+    if (!cow) {
+        XCompositeUnredirectSubwindows(dpy, root, CompositeRedirectManual);
+        XUngrabServer(dpy); XFlush(dpy);
+        zoom = 1; return;
+    }
     XserverRegion empty = XFixesCreateRegion(dpy, NULL, 0);
     XFixesSetWindowShapeRegion(dpy, cow, ShapeInput, 0, 0, empty);   /* clicks pass through */
     XFixesDestroyRegion(dpy, empty);
     rebuild_tree();
     XUngrabServer(dpy);
 
-    int scr = DefaultScreen(dpy);
-    XRenderPictFormat *fmt = XRenderFindVisualFormat(dpy, DefaultVisual(dpy, scr));
     cowpic = XRenderCreatePicture(dpy, cow, fmt, 0, NULL);
     backpix = XCreatePixmap(dpy, root, SW, SH, DefaultDepth(dpy, scr));
     backpic = XRenderCreatePicture(dpy, backpix, fmt, 0, NULL);
     rootpic = XRenderCreatePicture(dpy, root, fmt, 0, NULL);
     XRenderSetPictureFilter(dpy, rootpic, FilterNearest, NULL, 0);
     zoomed = 1; need_redraw = 1;
+    alarm(WATCHDOG_SECS);
 }
 
 static void zoom_off(void) {
@@ -166,6 +201,7 @@ static void zoom_off(void) {
     XCompositeUnredirectSubwindows(dpy, root, CompositeRedirectManual);
     XCompositeReleaseOverlayWindow(dpy, root);
     cow = 0; zoomed = 0; zoom = 1;
+    alarm(0);
     XFlush(dpy);
 }
 
@@ -174,7 +210,7 @@ static void handle(XEvent *e, double *pinch_base) {
         if (!XGetEventData(dpy, &e->xcookie)) return;
         XIGesturePinchEvent *g = e->xcookie.data;
         if (g->evtype == XI_GesturePinchBegin) *pinch_base = zoom;
-        zoom = *pinch_base * g->scale;
+        if (isfinite(g->scale) && g->scale > 0) zoom = *pinch_base * g->scale;
         if (zoom > 16) zoom = 16;
         if (zoom < 1) zoom = 1;
         if (!zoomed && zoom > 1.03) zoom_on();
@@ -183,7 +219,12 @@ static void handle(XEvent *e, double *pinch_base) {
         XFreeEventData(dpy, &e->xcookie);
         return;
     }
-    if (!zoomed) return;
+    if (!zoomed) {
+        if (e->type == ConfigureNotify && e->xconfigure.window == root) {
+            SW = e->xconfigure.width; SH = e->xconfigure.height;
+        }
+        return;
+    }
     if (e->type == damage_ev + XDamageNotify) {
         XDamageSubtract(dpy, ((XDamageNotifyEvent *)e)->damage, None, None);
         need_redraw = 1;
@@ -191,6 +232,11 @@ static void handle(XEvent *e, double *pinch_base) {
     }
     switch (e->type) {
     case ConfigureNotify:
+        if (e->xconfigure.window == root) {   /* monitor/resolution change */
+            zoom_off();
+            SW = e->xconfigure.width; SH = e->xconfigure.height;
+            break;
+        }
         for (int i = 0; i < nwins; i++)
             if (wins[i].id == e->xconfigure.window) {
                 Win *w = &wins[i];
@@ -211,12 +257,16 @@ static void handle(XEvent *e, double *pinch_base) {
 int main(int argc, char **argv) {
     double fps = 60;
     for (int i = 1; i < argc; i++) {
-        if (!strcmp(argv[i], "-r") && i + 1 < argc) fps = atof(argv[++i]);
+        if (!strcmp(argv[i], "-r") && i + 1 < argc) {
+            char *end; errno = 0;
+            fps = strtod(argv[++i], &end);
+            if (errno || *end || !isfinite(fps) || fps < 1 || fps > 1000) {
+                fputs("izoom: -r wants a number between 1 and 1000\n", stderr); return 1;
+            }
+        }
         else if (!strcmp(argv[i], "-p")) ; /* compat: pinch is always on */
         else { fputs("usage: izoom [-r fps]\n", stderr); return 1; }
     }
-    if (fps < 1) fps = 60;
-
     dpy = XOpenDisplay(NULL);
     if (!dpy) { fputs("izoom: cannot open display\n", stderr); return 1; }
     XSetErrorHandler(on_xerr);
@@ -238,17 +288,34 @@ int main(int argc, char **argv) {
         fputs("izoom: X server lacks XInput 2.4 gestures\n", stderr); return 1;
     }
 
+    /* Single instance: two izooms would fight over the overlay window. */
+    Atom lock = XInternAtom(dpy, "_IZOOM_LOCK", False);
+    XGrabServer(dpy);
+    if (XGetSelectionOwner(dpy, lock) != None) {
+        XUngrabServer(dpy);
+        fputs("izoom: already running\n", stderr); return 1;
+    }
+    Window lockwin = XCreateSimpleWindow(dpy, root, -1, -1, 1, 1, 0, 0, 0);
+    XSetSelectionOwner(dpy, lock, lockwin, CurrentTime);
+    XUngrabServer(dpy);
+
     /* Passive grab on root: every touchpad pinch comes to us. */
     unsigned char m[XIMaskLen(XI_LASTEVENT)] = {0};
     XISetMask(m, XI_GesturePinchBegin); XISetMask(m, XI_GesturePinchUpdate); XISetMask(m, XI_GesturePinchEnd);
     XIEventMask em = {XIAllMasterDevices, sizeof m, m};
     XIGrabModifiers mods = {XIAnyModifier, 0};
-    XIGrabPinchGestureBegin(dpy, XIAllMasterDevices, root, XIGrabModeAsync, XIGrabModeAsync, False, &em, 1, &mods);
-    XSelectInput(dpy, root, SubstructureNotifyMask);
+    xcheck();
+    int gr = XIGrabPinchGestureBegin(dpy, XIAllMasterDevices, root, XIGrabModeAsync, XIGrabModeAsync, False, &em, 1, &mods);
+    if (gr != 0 || mods.status != 0 || xcheck()) {
+        fputs("izoom: cannot grab touchpad pinch (another program holds it?)\n", stderr); return 1;
+    }
+    XSelectInput(dpy, root, SubstructureNotifyMask | StructureNotifyMask);
 
     struct sigaction sa = {.sa_handler = on_sig};
     sigaction(SIGUSR1, &sa, NULL); sigaction(SIGUSR2, &sa, NULL);
     sigaction(SIGINT, &sa, NULL); sigaction(SIGTERM, &sa, NULL);
+    struct sigaction al = {.sa_handler = on_alarm};
+    sigaction(SIGALRM, &al, NULL);
 
     double frame = 1.0 / fps, next = now(), pinch_base = 1;
     int lx = -1, ly = -1, xfd = ConnectionNumber(dpy);
@@ -274,6 +341,8 @@ int main(int argc, char **argv) {
         XQueryPointer(dpy, root, &r, &c, &cx, &cy, &x, &y, &mm);
         if (cx != lx || cy != ly) { need_redraw = 1; lx = cx; ly = cy; }
         if (need_redraw) { draw(cx, cy); need_redraw = 0; }
+        XSync(dpy, False);          /* bound latency; also proves the server is responding */
+        alarm(WATCHDOG_SECS);       /* feed watchdog */
 
         next += frame;
         double d = next - now();
