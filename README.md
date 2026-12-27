@@ -7,7 +7,7 @@
 - **Multi-monitor aware:** only the monitor under the pointer zooms, the others stay live at 1×, and the zoom follows the pointer across monitors.
 - **Fast:** XRender does the scaling inside the X server, and i3-zoomer redraws only when the pointer moves, the zoom changes or a window updates.
 - **Zero cost when idle:** when you're not zoomed, nothing is redirected and i3-zoomer sleeps. While zoomed it redraws only when something changes (pointer motion wakes it instantly), at your monitor's refresh rate, so a still screen costs 0% CPU even when zoomed.
-- **One file:** a single C file of about 400 lines, with no runtime dependencies in the static build.
+- **One file:** a single C file of about 600 lines, with no runtime dependencies in the static build.
 
 ## Requirements
 
