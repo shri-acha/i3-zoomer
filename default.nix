@@ -1,9 +1,14 @@
 { pkgs ? import <nixpkgs> {} }:
 pkgs.stdenv.mkDerivation {
   pname = "izoom";
-  version = "0.1";
+  version = "0.3.0";
   src = ./.;
   buildInputs = with pkgs; [ libx11 libxrender libxi libxcomposite libxdamage libxfixes libxext ];
-  buildPhase = "$CC -O2 -Wall -Wextra -o izoom izoom.c -lX11 -lXrender -lXi -lXcomposite -lXdamage -lXfixes";
-  installPhase = "install -Dm755 izoom $out/bin/izoom; install -Dm755 izoom-toggle $out/bin/izoom-toggle";
+  makeFlags = [ "PREFIX=$(out)" ];
+  meta = with pkgs.lib; {
+    description = "Full-screen live pinch-to-zoom for X11";
+    license = licenses.mit;
+    platforms = platforms.linux;
+    mainProgram = "izoom";
+  };
 }

@@ -3,7 +3,7 @@
 let s = pkgs.pkgsStatic; in
 s.stdenv.mkDerivation {
   pname = "izoom-static";
-  version = "0.1";
+  version = "0.3.0";
   src = ./.;
   nativeBuildInputs = [ s.buildPackages.pkg-config ];
   buildInputs = with s; [ libx11 libxrender libxi libxcomposite libxdamage libxfixes libxext ];

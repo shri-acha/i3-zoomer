@@ -32,6 +32,19 @@
 #include <time.h>
 #include <unistd.h>
 
+#ifndef IZOOM_VERSION
+#define IZOOM_VERSION "0.3.0"
+#endif
+
+#define USAGE \
+    "usage: izoom [-r fps] [-h] [-v]\n" \
+    "Full-screen pinch-to-zoom for X11. Run it once (e.g. from your i3 config), then\n" \
+    "pinch out on the touchpad to zoom around the pointer and pinch in to go back.\n\n" \
+    "  -r fps   max redraw rate while zoomed (1-1000, default 60)\n" \
+    "  -h       show this help\n" \
+    "  -v       show version\n\n" \
+    "signals:  SIGUSR1 zoom in, SIGUSR2 zoom out (bind to keys with pkill -USR1 izoom)\n"
+
 typedef struct {
     Window id;
     int x, y, w, h;            /* outer geometry incl. border */
@@ -314,7 +327,9 @@ int main(int argc, char **argv) {
             }
         }
         else if (!strcmp(argv[i], "-p")) ; /* compat: pinch is always on */
-        else { fputs("usage: izoom [-r fps]\n", stderr); return 1; }
+        else if (!strcmp(argv[i], "-v") || !strcmp(argv[i], "--version")) { puts("izoom " IZOOM_VERSION); return 0; }
+        else if (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")) { fputs(USAGE, stdout); return 0; }
+        else { fputs(USAGE, stderr); return 1; }
     }
     dpy = XOpenDisplay(NULL);
     if (!dpy) { fputs("izoom: cannot open display\n", stderr); return 1; }

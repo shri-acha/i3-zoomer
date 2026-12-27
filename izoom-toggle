@@ -1,3 +1,0 @@
-#!/bin/sh
-# Start izoom, or quit it if it's already running. Extra args go to izoom.
-pkill -x izoom || exec izoom "$@"
