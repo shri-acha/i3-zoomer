@@ -1,16 +1,16 @@
-/* izoom - full-screen live zoom for X11/i3, driven by touchpad pinch.
+/* i3-zoomer - full-screen live zoom for X11/i3, driven by touchpad pinch.
  *
  * Pinch out: the whole screen zooms in around the pointer. Pinch in: back to normal.
- * While zoomed izoom acts as a tiny compositor: all top-level windows are redirected
+ * While zoomed i3-zoomer acts as a tiny compositor: all top-level windows are redirected
  * off-screen and drawn magnified by XRender (scaling runs in the X server / GPU).
  * Mapping is proportional to the pointer: the pixel under the real cursor is always the
  * real pixel there, so clicks land exactly where you see them.
- * When not zoomed, nothing is redirected and izoom sleeps in XNextEvent (0% CPU).
+ * When not zoomed, nothing is redirected and i3-zoomer sleeps in XNextEvent (0% CPU).
  *
  * Signals: USR1 zoom in, USR2 zoom out (for i3 key bindings), INT/TERM quit.
  *
- * Safety: if izoom dies for any reason, the X server drops its redirection and the
- * normal screen comes back. A watchdog (SIGALRM) kills izoom if the render loop
+ * Safety: if i3-zoomer dies for any reason, the X server drops its redirection and the
+ * normal screen comes back. A watchdog (SIGALRM) kills i3-zoomer if the render loop
  * stalls while zoomed, so a hang can never leave you with a frozen screen.
  */
 #include <X11/Xlib.h>
@@ -32,18 +32,18 @@
 #include <time.h>
 #include <unistd.h>
 
-#ifndef IZOOM_VERSION
-#define IZOOM_VERSION "0.3.0"
+#ifndef I3_ZOOMER_VERSION
+#define I3_ZOOMER_VERSION "0.3.0"
 #endif
 
 #define USAGE \
-    "usage: izoom [-r fps] [-h] [-v]\n" \
+    "usage: i3-zoomer [-r fps] [-h] [-v]\n" \
     "Full-screen pinch-to-zoom for X11. Run it once (e.g. from your i3 config), then\n" \
     "pinch out on the touchpad to zoom around the pointer and pinch in to go back.\n\n" \
     "  -r fps   max redraw rate while zoomed (1-1000, default 60)\n" \
     "  -h       show this help\n" \
     "  -v       show version\n\n" \
-    "signals:  SIGUSR1 zoom in, SIGUSR2 zoom out (bind to keys with pkill -USR1 izoom)\n"
+    "signals:  SIGUSR1 zoom in, SIGUSR2 zoom out (bind to keys with pkill -USR1 i3-zoomer)\n"
 
 typedef struct {
     Window id;
@@ -201,7 +201,7 @@ static void zoom_on(void) {
     if (zoomed) return;
     int scr = DefaultScreen(dpy);
     XRenderPictFormat *fmt = XRenderFindVisualFormat(dpy, DefaultVisual(dpy, scr));
-    if (!fmt) { fputs("izoom: no render format for default visual\n", stderr); zoom = 1; return; }
+    if (!fmt) { fputs("i3-zoomer: no render format for default visual\n", stderr); zoom = 1; return; }
 
     xcheck();
     wallpic = wallpaper_picture(fmt);
@@ -219,7 +219,7 @@ static void zoom_on(void) {
 
     XCompositeRedirectSubwindows(dpy, root, CompositeRedirectManual);
     if (xcheck()) {   /* usually BadAccess: another compositor is running */
-        fputs("izoom: cannot redirect windows (another compositor running?)\n", stderr);
+        fputs("i3-zoomer: cannot redirect windows (another compositor running?)\n", stderr);
         XRenderFreePicture(dpy, cowpic); cowpic = 0;
         XCompositeReleaseOverlayWindow(dpy, root);
         goto fail;
@@ -323,41 +323,41 @@ int main(int argc, char **argv) {
             char *end; errno = 0;
             fps = strtod(argv[++i], &end);
             if (errno || *end || !isfinite(fps) || fps < 1 || fps > 1000) {
-                fputs("izoom: -r wants a number between 1 and 1000\n", stderr); return 1;
+                fputs("i3-zoomer: -r wants a number between 1 and 1000\n", stderr); return 1;
             }
         }
         else if (!strcmp(argv[i], "-p")) ; /* compat: pinch is always on */
-        else if (!strcmp(argv[i], "-v") || !strcmp(argv[i], "--version")) { puts("izoom " IZOOM_VERSION); return 0; }
+        else if (!strcmp(argv[i], "-v") || !strcmp(argv[i], "--version")) { puts("i3-zoomer " I3_ZOOMER_VERSION); return 0; }
         else if (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")) { fputs(USAGE, stdout); return 0; }
         else { fputs(USAGE, stderr); return 1; }
     }
     dpy = XOpenDisplay(NULL);
-    if (!dpy) { fputs("izoom: cannot open display\n", stderr); return 1; }
+    if (!dpy) { fputs("i3-zoomer: cannot open display\n", stderr); return 1; }
     XSetErrorHandler(on_xerr);
     int scr = DefaultScreen(dpy);
     root = RootWindow(dpy, scr);
     SW = DisplayWidth(dpy, scr); SH = DisplayHeight(dpy, scr);
 
     int ev, er, maj, min;
-    if (!XRenderQueryExtension(dpy, &ev, &er)) { fputs("izoom: no XRender\n", stderr); return 1; }
+    if (!XRenderQueryExtension(dpy, &ev, &er)) { fputs("i3-zoomer: no XRender\n", stderr); return 1; }
     maj = 0; min = 4;
     if (!XCompositeQueryExtension(dpy, &ev, &er) || (XCompositeQueryVersion(dpy, &maj, &min), maj == 0 && min < 2)) {
-        fputs("izoom: no Composite 0.2+\n", stderr); return 1;
+        fputs("i3-zoomer: no Composite 0.2+\n", stderr); return 1;
     }
-    if (!XDamageQueryExtension(dpy, &damage_ev, &er)) { fputs("izoom: no Damage\n", stderr); return 1; }
-    if (!XFixesQueryExtension(dpy, &ev, &er)) { fputs("izoom: no XFixes\n", stderr); return 1; }
+    if (!XDamageQueryExtension(dpy, &damage_ev, &er)) { fputs("i3-zoomer: no Damage\n", stderr); return 1; }
+    if (!XFixesQueryExtension(dpy, &ev, &er)) { fputs("i3-zoomer: no XFixes\n", stderr); return 1; }
     maj = 2; min = 4;
     if (!XQueryExtension(dpy, "XInputExtension", &xi_op, &ev, &er) ||
         XIQueryVersion(dpy, &maj, &min) != Success || maj * 100 + min < 204) {
-        fputs("izoom: X server lacks XInput 2.4 gestures\n", stderr); return 1;
+        fputs("i3-zoomer: X server lacks XInput 2.4 gestures\n", stderr); return 1;
     }
 
-    /* Single instance: two izooms would fight over the overlay window. */
-    Atom lock = XInternAtom(dpy, "_IZOOM_LOCK", False);
+    /* Single instance: two i3-zoomer instances would fight over the overlay window. */
+    Atom lock = XInternAtom(dpy, "_I3_ZOOMER_LOCK", False);
     XGrabServer(dpy);
     if (XGetSelectionOwner(dpy, lock) != None) {
         XUngrabServer(dpy);
-        fputs("izoom: already running\n", stderr); return 1;
+        fputs("i3-zoomer: already running\n", stderr); return 1;
     }
     Window lockwin = XCreateSimpleWindow(dpy, root, -1, -1, 1, 1, 0, 0, 0);
     XSetSelectionOwner(dpy, lock, lockwin, CurrentTime);
@@ -371,7 +371,7 @@ int main(int argc, char **argv) {
     xcheck();
     int gr = XIGrabPinchGestureBegin(dpy, XIAllMasterDevices, root, XIGrabModeAsync, XIGrabModeAsync, False, &em, 1, &mods);
     if (gr != 0 || mods.status != 0 || xcheck()) {
-        fputs("izoom: cannot grab touchpad pinch (another program holds it?)\n", stderr); return 1;
+        fputs("i3-zoomer: cannot grab touchpad pinch (another program holds it?)\n", stderr); return 1;
     }
     XSelectInput(dpy, root, SubstructureNotifyMask | StructureNotifyMask);
 

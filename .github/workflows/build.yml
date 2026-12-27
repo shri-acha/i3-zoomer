@@ -20,7 +20,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libx11-dev libxrender-dev libxi-dev libxcomposite-dev libxdamage-dev libxfixes-dev
           make CFLAGS="-O2 -Wall -Wextra -Werror"
-          ./izoom --version
+          ./i3-zoomer --version
 
       - uses: cachix/install-nix-action@v31
         with:
@@ -29,19 +29,19 @@ jobs:
       - name: Build fully static binary
         run: |
           nix-build static.nix -o result-static
-          cp result-static/bin/izoom izoom-x86_64-linux
-          ldd izoom-x86_64-linux || true
-          sha256sum izoom-x86_64-linux > izoom-x86_64-linux.sha256
+          cp result-static/bin/i3-zoomer i3-zoomer-x86_64-linux
+          ldd i3-zoomer-x86_64-linux || true
+          sha256sum i3-zoomer-x86_64-linux > i3-zoomer-x86_64-linux.sha256
 
       - uses: actions/upload-artifact@v4
         with:
-          name: izoom-x86_64-linux
-          path: izoom-x86_64-linux*
+          name: i3-zoomer-x86_64-linux
+          path: i3-zoomer-x86_64-linux*
 
       - name: Publish release
         if: startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" izoom-x86_64-linux izoom-x86_64-linux.sha256 \
-            --title "izoom $GITHUB_REF_NAME" --notes-file CHANGELOG.md --verify-tag
+          gh release create "$GITHUB_REF_NAME" i3-zoomer-x86_64-linux i3-zoomer-x86_64-linux.sha256 \
+            --title "i3-zoomer $GITHUB_REF_NAME" --notes-file CHANGELOG.md --verify-tag

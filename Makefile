@@ -4,16 +4,16 @@ CFLAGS  ?= -O2
 CFLAGS  += -Wall -Wextra
 LIBS     = -lX11 -lXrender -lXi -lXcomposite -lXdamage -lXfixes
 
-izoom: izoom.c
-	$(CC) $(CFLAGS) $(CPPFLAGS) $(LDFLAGS) -o $@ izoom.c $(LIBS)
+i3-zoomer: i3-zoomer.c
+	$(CC) $(CFLAGS) $(CPPFLAGS) $(LDFLAGS) -o $@ i3-zoomer.c $(LIBS)
 
-install: izoom
-	install -Dm755 izoom $(DESTDIR)$(PREFIX)/bin/izoom
+install: i3-zoomer
+	install -Dm755 i3-zoomer $(DESTDIR)$(PREFIX)/bin/i3-zoomer
 
 uninstall:
-	rm -f $(DESTDIR)$(PREFIX)/bin/izoom
+	rm -f $(DESTDIR)$(PREFIX)/bin/i3-zoomer
 
 clean:
-	rm -f izoom
+	rm -f i3-zoomer
 
 .PHONY: install uninstall clean

@@ -2,11 +2,11 @@
 { pkgs ? import <nixpkgs> {} }:
 let s = pkgs.pkgsStatic; in
 s.stdenv.mkDerivation {
-  pname = "izoom-static";
+  pname = "i3-zoomer-static";
   version = "0.3.0";
   src = ./.;
   nativeBuildInputs = [ s.buildPackages.pkg-config ];
   buildInputs = with s; [ libx11 libxrender libxi libxcomposite libxdamage libxfixes libxext ];
-  buildPhase = "$CC -O2 -Wall -Wextra -static -o izoom izoom.c $($PKG_CONFIG --static --libs x11 xrender xi xcomposite xdamage xfixes)";
-  installPhase = "install -Dm755 izoom $out/bin/izoom";
+  buildPhase = "$CC -O2 -Wall -Wextra -static -o i3-zoomer i3-zoomer.c $($PKG_CONFIG --static --libs x11 xrender xi xcomposite xdamage xfixes)";
+  installPhase = "install -Dm755 i3-zoomer $out/bin/i3-zoomer";
 }
