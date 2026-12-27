@@ -15,6 +15,7 @@
  */
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
+#include <X11/Xatom.h>
 #include <X11/extensions/Xrender.h>
 #include <X11/extensions/Xcomposite.h>
 #include <X11/extensions/Xdamage.h>
@@ -45,7 +46,7 @@ static Display *dpy;
 static Window root, cow;
 static int SW, SH, damage_ev, xi_op;
 static Win *wins; static int nwins, capw;
-static Picture rootpic, backpic, cowpic;
+static Picture wallpic, backpic, cowpic;   /* wallpic: root wallpaper pixmap, or 0 */
 static Pixmap backpix;
 static int zoomed, tree_dirty, need_redraw;
 static double zoom = 1;
@@ -120,12 +121,15 @@ static void draw(int cx, int cy) {
     XRenderColor black = {0, 0, 0, 0xffff};
     XRenderFillRectangle(dpy, PictOpSrc, backpic, &black, 0, 0, SW, SH);
 
-    /* root background (wallpaper), then windows bottom to top */
-    XTransform t = {{{XDoubleToFixed(inv), 0, XDoubleToFixed(ox)},
-                     {0, XDoubleToFixed(inv), XDoubleToFixed(oy)},
-                     {0, 0, XDoubleToFixed(1)}}};
-    XRenderSetPictureTransform(dpy, rootpic, &t);
-    XRenderComposite(dpy, PictOpSrc, rootpic, None, backpic, 0, 0, 0, 0, 0, 0, SW, SH);
+    /* wallpaper (if any), then windows bottom to top. We never read the root window
+     * itself: with the overlay up it would read back our own previous frame. */
+    if (wallpic) {
+        XTransform t = {{{XDoubleToFixed(inv), 0, XDoubleToFixed(ox)},
+                         {0, XDoubleToFixed(inv), XDoubleToFixed(oy)},
+                         {0, 0, XDoubleToFixed(1)}}};
+        XRenderSetPictureTransform(dpy, wallpic, &t);
+        XRenderComposite(dpy, PictOpSrc, wallpic, None, backpic, 0, 0, 0, 0, 0, 0, SW, SH);
+    }
 
     for (int i = 0; i < nwins; i++) {
         Win *w = &wins[i];
@@ -156,6 +160,30 @@ static void draw(int cx, int cy) {
     XFlush(dpy);
 }
 
+static int query_pointer(int *x, int *y) {
+    Window r, c; int wx, wy; unsigned m;
+    return XQueryPointer(dpy, root, &r, &c, x, y, &wx, &wy, &m);
+}
+
+static Picture wallpaper_picture(XRenderPictFormat *fmt) {
+    Atom prop = XInternAtom(dpy, "_XROOTPMAP_ID", True), type;
+    if (prop == None) return 0;
+    int f; unsigned long n, after; unsigned char *data = NULL; Picture p = 0;
+    if (XGetWindowProperty(dpy, root, prop, 0, 1, False, XA_PIXMAP, &type, &f, &n, &after, &data) == Success
+        && data && type == XA_PIXMAP && f == 32 && n == 1) {
+        Pixmap pm = *(Pixmap *)data;
+        XRenderPictureAttributes pa = {.repeat = RepeatNormal};
+        p = XRenderCreatePicture(dpy, pm, fmt, CPRepeat, &pa);
+        XRenderSetPictureFilter(dpy, p, FilterNearest, NULL, 0);
+        if (xcheck()) p = 0;   /* stale/odd pixmap: just use black */
+    }
+    if (data) XFree(data);
+    return p;
+}
+
+/* No-flash order: put the overlay up (it starts transparent, showing the current screen),
+ * then redirect windows underneath it, then paint the first frame, all while other
+ * clients are paused by the server grab. The screen never shows the bare root window. */
 static void zoom_on(void) {
     if (zoomed) return;
     int scr = DefaultScreen(dpy);
@@ -163,46 +191,67 @@ static void zoom_on(void) {
     if (!fmt) { fputs("izoom: no render format for default visual\n", stderr); zoom = 1; return; }
 
     xcheck();
+    wallpic = wallpaper_picture(fmt);
+    backpix = XCreatePixmap(dpy, root, SW, SH, DefaultDepth(dpy, scr));
+    backpic = XRenderCreatePicture(dpy, backpix, fmt, 0, NULL);
+
     XGrabServer(dpy);
-    XCompositeRedirectSubwindows(dpy, root, CompositeRedirectManual);
-    if (xcheck()) {   /* usually BadAccess: another compositor is running */
-        XUngrabServer(dpy); XFlush(dpy);
-        fputs("izoom: cannot redirect windows (another compositor running?)\n", stderr);
-        zoom = 1; return;
-    }
     cow = XCompositeGetOverlayWindow(dpy, root);
-    if (!cow) {
-        XCompositeUnredirectSubwindows(dpy, root, CompositeRedirectManual);
-        XUngrabServer(dpy); XFlush(dpy);
-        zoom = 1; return;
-    }
+    if (!cow || xcheck()) goto fail;
+    XSetWindowBackgroundPixmap(dpy, cow, None);          /* never clear to black */
     XserverRegion empty = XFixesCreateRegion(dpy, NULL, 0);
     XFixesSetWindowShapeRegion(dpy, cow, ShapeInput, 0, 0, empty);   /* clicks pass through */
     XFixesDestroyRegion(dpy, empty);
-    rebuild_tree();
-    XUngrabServer(dpy);
-
     cowpic = XRenderCreatePicture(dpy, cow, fmt, 0, NULL);
-    backpix = XCreatePixmap(dpy, root, SW, SH, DefaultDepth(dpy, scr));
-    backpic = XRenderCreatePicture(dpy, backpix, fmt, 0, NULL);
-    rootpic = XRenderCreatePicture(dpy, root, fmt, 0, NULL);
-    XRenderSetPictureFilter(dpy, rootpic, FilterNearest, NULL, 0);
-    zoomed = 1; need_redraw = 1;
+
+    XCompositeRedirectSubwindows(dpy, root, CompositeRedirectManual);
+    if (xcheck()) {   /* usually BadAccess: another compositor is running */
+        fputs("izoom: cannot redirect windows (another compositor running?)\n", stderr);
+        XRenderFreePicture(dpy, cowpic); cowpic = 0;
+        XCompositeReleaseOverlayWindow(dpy, root);
+        goto fail;
+    }
+    rebuild_tree();
+    zoomed = 1;
+    int cx = SW / 2, cy = SH / 2;
+    query_pointer(&cx, &cy);
+    draw(cx, cy);
+    XUngrabServer(dpy);
+    XSync(dpy, False);
+    need_redraw = 0;
     alarm(WATCHDOG_SECS);
+    return;
+
+fail:
+    XUngrabServer(dpy);
+    XRenderFreePicture(dpy, backpic); XFreePixmap(dpy, backpix);
+    if (wallpic) XRenderFreePicture(dpy, wallpic);
+    backpic = 0; backpix = 0; wallpic = 0; cow = 0;
+    XSync(dpy, False);
+    zoom = 1;
 }
 
+/* Reverse: paint an exact 1x frame first, so the overlay already matches the real
+ * screen, then unredirect and drop the overlay in one grabbed step. */
 static void zoom_off(void) {
     if (!zoomed) return;
+    zoom = 1;
+    if (tree_dirty) rebuild_tree();
+    draw(0, 0);
+    XGrabServer(dpy);
+    XCompositeUnredirectSubwindows(dpy, root, CompositeRedirectManual);
+    XSync(dpy, False);
+    XCompositeReleaseOverlayWindow(dpy, root);
+    XUngrabServer(dpy);
     win_free_all();
-    XRenderFreePicture(dpy, rootpic);
+    if (wallpic) XRenderFreePicture(dpy, wallpic);
     XRenderFreePicture(dpy, backpic);
     XRenderFreePicture(dpy, cowpic);
     XFreePixmap(dpy, backpix);
-    XCompositeUnredirectSubwindows(dpy, root, CompositeRedirectManual);
-    XCompositeReleaseOverlayWindow(dpy, root);
-    cow = 0; zoomed = 0; zoom = 1;
+    wallpic = backpic = cowpic = 0; backpix = 0;
+    cow = 0; zoomed = 0;
     alarm(0);
-    XFlush(dpy);
+    XSync(dpy, False);
 }
 
 static void handle(XEvent *e, double *pinch_base) {
