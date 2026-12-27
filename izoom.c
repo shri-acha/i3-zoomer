@@ -1,0 +1,287 @@
+/* izoom - full-screen live zoom for X11/i3, driven by touchpad pinch.
+ *
+ * Pinch out: the whole screen zooms in around the pointer. Pinch in: back to normal.
+ * While zoomed izoom acts as a tiny compositor: all top-level windows are redirected
+ * off-screen and drawn magnified by XRender (scaling runs in the X server / GPU).
+ * Mapping is proportional to the pointer: the pixel under the real cursor is always the
+ * real pixel there, so clicks land exactly where you see them.
+ * When not zoomed, nothing is redirected and izoom sleeps in XNextEvent (0% CPU).
+ *
+ * Signals: USR1 zoom in, USR2 zoom out (for i3 key bindings), INT/TERM quit.
+ */
+#include <X11/Xlib.h>
+#include <X11/Xutil.h>
+#include <X11/extensions/Xrender.h>
+#include <X11/extensions/Xcomposite.h>
+#include <X11/extensions/Xdamage.h>
+#include <X11/extensions/Xfixes.h>
+#include <X11/extensions/shape.h>
+#include <X11/extensions/XInput2.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+typedef struct {
+    Window id;
+    int x, y, w, h;            /* outer geometry incl. border */
+    int mapped, alpha;
+    XRenderPictFormat *fmt;
+    Pixmap pix;
+    Picture pic;
+    Damage dmg;
+} Win;
+
+static Display *dpy;
+static Window root, cow;
+static int SW, SH, damage_ev, xi_op;
+static Win *wins; static int nwins, capw;
+static Picture rootpic, backpic, cowpic;
+static Pixmap backpix;
+static int zoomed, tree_dirty, need_redraw;
+static double zoom = 1;
+
+static volatile sig_atomic_t sig_in, sig_out, sig_quit;
+static void on_sig(int s) {
+    if (s == SIGUSR1) sig_in++; else if (s == SIGUSR2) sig_out++; else sig_quit = 1;
+}
+static int on_xerr(Display *d, XErrorEvent *e) { (void)d; (void)e; return 0; } /* windows vanish; ignore */
+
+static double now(void) {
+    struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec + t.tv_nsec * 1e-9;
+}
+
+static void win_release(Win *w) {
+    if (w->pic) XRenderFreePicture(dpy, w->pic);
+    if (w->pix) XFreePixmap(dpy, w->pix);
+    w->pic = 0; w->pix = 0;
+}
+
+static void win_free_all(void) {
+    for (int i = 0; i < nwins; i++) {
+        win_release(&wins[i]);
+        if (wins[i].dmg) XDamageDestroy(dpy, wins[i].dmg);
+    }
+    nwins = 0;
+}
+
+/* Rebuild the stacking list (bottom to top). Only runs on structural changes. */
+static void rebuild_tree(void) {
+    Window r, p, *kids = NULL; unsigned n = 0;
+    win_free_all();
+    if (!XQueryTree(dpy, root, &r, &p, &kids, &n)) return;
+    if ((int)n > capw) { capw = n + 32; wins = realloc(wins, capw * sizeof *wins); }
+    for (unsigned i = 0; i < n; i++) {
+        if (kids[i] == cow) continue;
+        XWindowAttributes a;
+        if (!XGetWindowAttributes(dpy, kids[i], &a)) continue;
+        if (a.class != InputOutput || a.map_state != IsViewable) continue;
+        Win *w = &wins[nwins++];
+        memset(w, 0, sizeof *w);
+        w->id = kids[i];
+        w->x = a.x; w->y = a.y;
+        w->w = a.width + 2 * a.border_width; w->h = a.height + 2 * a.border_width;
+        w->fmt = XRenderFindVisualFormat(dpy, a.visual);
+        w->alpha = w->fmt && w->fmt->type == PictTypeDirect && w->fmt->direct.alphaMask;
+        w->mapped = 1;
+        w->dmg = XDamageCreate(dpy, w->id, XDamageReportNonEmpty);
+    }
+    if (kids) XFree(kids);
+    tree_dirty = 0;
+    need_redraw = 1;
+}
+
+static void draw(int cx, int cy) {
+    double inv = 1.0 / zoom;
+    /* proportional tracking: view origin o = c*(1-1/z), so screen point c shows source c */
+    double ox = cx * (1 - inv), oy = cy * (1 - inv);
+
+    XRenderColor black = {0, 0, 0, 0xffff};
+    XRenderFillRectangle(dpy, PictOpSrc, backpic, &black, 0, 0, SW, SH);
+
+    /* root background (wallpaper), then windows bottom to top */
+    XTransform t = {{{XDoubleToFixed(inv), 0, XDoubleToFixed(ox)},
+                     {0, XDoubleToFixed(inv), XDoubleToFixed(oy)},
+                     {0, 0, XDoubleToFixed(1)}}};
+    XRenderSetPictureTransform(dpy, rootpic, &t);
+    XRenderComposite(dpy, PictOpSrc, rootpic, None, backpic, 0, 0, 0, 0, 0, 0, SW, SH);
+
+    for (int i = 0; i < nwins; i++) {
+        Win *w = &wins[i];
+        /* on-screen rect of this window after zoom; skip if not visible */
+        int dx0 = (int)((w->x - ox) * zoom), dy0 = (int)((w->y - oy) * zoom);
+        int dx1 = (int)((w->x + w->w - ox) * zoom) + 1, dy1 = (int)((w->y + w->h - oy) * zoom) + 1;
+        if (dx0 < 0) dx0 = 0; if (dy0 < 0) dy0 = 0;
+        if (dx1 > SW) dx1 = SW; if (dy1 > SH) dy1 = SH;
+        if (dx0 >= dx1 || dy0 >= dy1) continue;
+
+        if (!w->pic) {
+            w->pix = XCompositeNameWindowPixmap(dpy, w->id);
+            if (!w->pix || !w->fmt) continue;
+            w->pic = XRenderCreatePicture(dpy, w->pix, w->fmt, 0, NULL);
+            XRenderSetPictureFilter(dpy, w->pic, FilterNearest, NULL, 0);
+        }
+        XTransform wt = {{{XDoubleToFixed(inv), 0, XDoubleToFixed(ox - w->x)},
+                          {0, XDoubleToFixed(inv), XDoubleToFixed(oy - w->y)},
+                          {0, 0, XDoubleToFixed(1)}}};
+        XRenderSetPictureTransform(dpy, w->pic, &wt);
+        XRenderComposite(dpy, w->alpha ? PictOpOver : PictOpSrc, w->pic, None, backpic,
+                         dx0, dy0, 0, 0, dx0, dy0, dx1 - dx0, dy1 - dy0);
+    }
+    XRenderComposite(dpy, PictOpSrc, backpic, None, cowpic, 0, 0, 0, 0, 0, 0, SW, SH);
+    XFlush(dpy);
+}
+
+static void zoom_on(void) {
+    if (zoomed) return;
+    XGrabServer(dpy);
+    XCompositeRedirectSubwindows(dpy, root, CompositeRedirectManual);
+    cow = XCompositeGetOverlayWindow(dpy, root);
+    XserverRegion empty = XFixesCreateRegion(dpy, NULL, 0);
+    XFixesSetWindowShapeRegion(dpy, cow, ShapeInput, 0, 0, empty);   /* clicks pass through */
+    XFixesDestroyRegion(dpy, empty);
+    rebuild_tree();
+    XUngrabServer(dpy);
+
+    int scr = DefaultScreen(dpy);
+    XRenderPictFormat *fmt = XRenderFindVisualFormat(dpy, DefaultVisual(dpy, scr));
+    cowpic = XRenderCreatePicture(dpy, cow, fmt, 0, NULL);
+    backpix = XCreatePixmap(dpy, root, SW, SH, DefaultDepth(dpy, scr));
+    backpic = XRenderCreatePicture(dpy, backpix, fmt, 0, NULL);
+    rootpic = XRenderCreatePicture(dpy, root, fmt, 0, NULL);
+    XRenderSetPictureFilter(dpy, rootpic, FilterNearest, NULL, 0);
+    zoomed = 1; need_redraw = 1;
+}
+
+static void zoom_off(void) {
+    if (!zoomed) return;
+    win_free_all();
+    XRenderFreePicture(dpy, rootpic);
+    XRenderFreePicture(dpy, backpic);
+    XRenderFreePicture(dpy, cowpic);
+    XFreePixmap(dpy, backpix);
+    XCompositeUnredirectSubwindows(dpy, root, CompositeRedirectManual);
+    XCompositeReleaseOverlayWindow(dpy, root);
+    cow = 0; zoomed = 0; zoom = 1;
+    XFlush(dpy);
+}
+
+static void handle(XEvent *e, double *pinch_base) {
+    if (e->type == GenericEvent && e->xcookie.extension == xi_op) {
+        if (!XGetEventData(dpy, &e->xcookie)) return;
+        XIGesturePinchEvent *g = e->xcookie.data;
+        if (g->evtype == XI_GesturePinchBegin) *pinch_base = zoom;
+        zoom = *pinch_base * g->scale;
+        if (zoom > 16) zoom = 16;
+        if (zoom < 1) zoom = 1;
+        if (!zoomed && zoom > 1.03) zoom_on();
+        if (g->evtype == XI_GesturePinchEnd && zoom < 1.1) zoom_off();
+        need_redraw = 1;
+        XFreeEventData(dpy, &e->xcookie);
+        return;
+    }
+    if (!zoomed) return;
+    if (e->type == damage_ev + XDamageNotify) {
+        XDamageSubtract(dpy, ((XDamageNotifyEvent *)e)->damage, None, None);
+        need_redraw = 1;
+        return;
+    }
+    switch (e->type) {
+    case ConfigureNotify:
+        for (int i = 0; i < nwins; i++)
+            if (wins[i].id == e->xconfigure.window) {
+                Win *w = &wins[i];
+                int nw = e->xconfigure.width + 2 * e->xconfigure.border_width;
+                int nh = e->xconfigure.height + 2 * e->xconfigure.border_width;
+                if (nw != w->w || nh != w->h) win_release(w);   /* new backing pixmap */
+                w->x = e->xconfigure.x; w->y = e->xconfigure.y; w->w = nw; w->h = nh;
+                need_redraw = 1;
+            }
+        tree_dirty = 1;   /* may also be a restack */
+        break;
+    case MapNotify: case UnmapNotify: case DestroyNotify: case ReparentNotify: case CirculateNotify:
+        tree_dirty = 1;
+        break;
+    }
+}
+
+int main(int argc, char **argv) {
+    double fps = 60;
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "-r") && i + 1 < argc) fps = atof(argv[++i]);
+        else if (!strcmp(argv[i], "-p")) ; /* compat: pinch is always on */
+        else { fputs("usage: izoom [-r fps]\n", stderr); return 1; }
+    }
+    if (fps < 1) fps = 60;
+
+    dpy = XOpenDisplay(NULL);
+    if (!dpy) { fputs("izoom: cannot open display\n", stderr); return 1; }
+    XSetErrorHandler(on_xerr);
+    int scr = DefaultScreen(dpy);
+    root = RootWindow(dpy, scr);
+    SW = DisplayWidth(dpy, scr); SH = DisplayHeight(dpy, scr);
+
+    int ev, er, maj, min;
+    if (!XRenderQueryExtension(dpy, &ev, &er)) { fputs("izoom: no XRender\n", stderr); return 1; }
+    maj = 0; min = 4;
+    if (!XCompositeQueryExtension(dpy, &ev, &er) || (XCompositeQueryVersion(dpy, &maj, &min), maj == 0 && min < 2)) {
+        fputs("izoom: no Composite 0.2+\n", stderr); return 1;
+    }
+    if (!XDamageQueryExtension(dpy, &damage_ev, &er)) { fputs("izoom: no Damage\n", stderr); return 1; }
+    if (!XFixesQueryExtension(dpy, &ev, &er)) { fputs("izoom: no XFixes\n", stderr); return 1; }
+    maj = 2; min = 4;
+    if (!XQueryExtension(dpy, "XInputExtension", &xi_op, &ev, &er) ||
+        XIQueryVersion(dpy, &maj, &min) != Success || maj * 100 + min < 204) {
+        fputs("izoom: X server lacks XInput 2.4 gestures\n", stderr); return 1;
+    }
+
+    /* Passive grab on root: every touchpad pinch comes to us. */
+    unsigned char m[XIMaskLen(XI_LASTEVENT)] = {0};
+    XISetMask(m, XI_GesturePinchBegin); XISetMask(m, XI_GesturePinchUpdate); XISetMask(m, XI_GesturePinchEnd);
+    XIEventMask em = {XIAllMasterDevices, sizeof m, m};
+    XIGrabModifiers mods = {XIAnyModifier, 0};
+    XIGrabPinchGestureBegin(dpy, XIAllMasterDevices, root, XIGrabModeAsync, XIGrabModeAsync, False, &em, 1, &mods);
+    XSelectInput(dpy, root, SubstructureNotifyMask);
+
+    struct sigaction sa = {.sa_handler = on_sig};
+    sigaction(SIGUSR1, &sa, NULL); sigaction(SIGUSR2, &sa, NULL);
+    sigaction(SIGINT, &sa, NULL); sigaction(SIGTERM, &sa, NULL);
+
+    double frame = 1.0 / fps, next = now(), pinch_base = 1;
+    int lx = -1, ly = -1, xfd = ConnectionNumber(dpy);
+
+    while (!sig_quit) {
+        while (sig_in)  { sig_in--;  if (!zoomed) { zoom = 1; zoom_on(); } zoom *= 1.5; need_redraw = 1; }
+        while (sig_out) { sig_out--; zoom /= 1.5; need_redraw = 1; if (zoom < 1.1) zoom_off(); }
+        if (zoom > 16) zoom = 16;
+
+        while (XPending(dpy)) {
+            XEvent e;
+            XNextEvent(dpy, &e);
+            handle(&e, &pinch_base);
+        }
+        if (!zoomed) {   /* idle: sleep until X traffic or a signal (poll returns EINTR) */
+            struct pollfd p = {xfd, POLLIN, 0};
+            poll(&p, 1, -1);
+            continue;
+        }
+        if (tree_dirty) rebuild_tree();
+
+        Window r, c; int cx, cy, x, y; unsigned mm;
+        XQueryPointer(dpy, root, &r, &c, &cx, &cy, &x, &y, &mm);
+        if (cx != lx || cy != ly) { need_redraw = 1; lx = cx; ly = cy; }
+        if (need_redraw) { draw(cx, cy); need_redraw = 0; }
+
+        next += frame;
+        double d = next - now();
+        if (d < 0) { next = now(); d = 0; }
+        struct pollfd p = {xfd, POLLIN, 0};
+        poll(&p, 1, (int)(d * 1000));
+    }
+    zoom_off();
+    XCloseDisplay(dpy);
+    return 0;
+}
