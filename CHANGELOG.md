@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.5.0 (2026-12-27)
+- Wayland support for Hyprland (IPC `cursor:zoom_factor`), GNOME (screen magnifier) and KDE Plasma (KWin zoom over D-Bus). Pinch gestures come from `libinput debug-events`; the backend is detected automatically or chosen with `-b`.
+- X11: browsers no longer zoom along with the screen. The pinch grab now also covers the touchpad device itself, not just the master pointer.
+- `SIGHUP` resets the zoom to 1×.
+
 ## 0.4.0 (2026-12-27)
 - `-m super|alt|ctrl|shift`: only zoom on modifier+pinch, so plain pinches reach apps again.
 - Escape is observed instead of grabbed: it leaves zoom and still reaches the focused app.

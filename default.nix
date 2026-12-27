@@ -1,7 +1,7 @@
 { pkgs ? import <nixpkgs> {} }:
 pkgs.stdenv.mkDerivation {
   pname = "i3-zoomer";
-  version = "0.4.0";
+  version = "0.5.0";
   src = ./.;
   buildInputs = with pkgs; [ libx11 libxrender libxi libxcomposite libxdamage libxfixes libxext libxrandr ];
   makeFlags = [ "PREFIX=$(out)" ];

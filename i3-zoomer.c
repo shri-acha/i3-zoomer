@@ -9,7 +9,11 @@
  *
  * The cursor is the real hardware cursor at normal size; it always points at the
  * right pixel because the zoom is centred on it. Escape leaves zoom (and still reaches the focused app).
- * Signals: USR1 zoom in, USR2 zoom out (for i3 key bindings), INT/TERM quit.
+ * Signals: USR1 zoom in, USR2 zoom out, HUP reset zoom (for key bindings), INT/TERM quit.
+ *
+ * Wayland: no protocol lets a client magnify the screen, so there i3-zoomer reads pinch
+ * gestures from `libinput debug-events` and drives the compositor's own zoom
+ * (Hyprland, GNOME or KDE Plasma). See wl_main().
  *
  * Safety: if i3-zoomer dies for any reason, the X server drops its redirection and the
  * normal screen comes back. A watchdog (SIGALRM) kills i3-zoomer if the render loop
@@ -27,6 +31,11 @@
 #include <X11/extensions/shape.h>
 #include <X11/extensions/XInput2.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <sys/file.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <sys/wait.h>
 #include <math.h>
 #include <poll.h>
 #include <signal.h>
@@ -37,21 +46,24 @@
 #include <unistd.h>
 
 #ifndef I3_ZOOMER_VERSION
-#define I3_ZOOMER_VERSION "0.4.0"
+#define I3_ZOOMER_VERSION "0.5.0"
 #endif
 
 #define USAGE \
-    "usage: i3-zoomer [-m mod] [-r fps] [-s] [-h] [-v]\n" \
+    "usage: i3-zoomer [-b backend] [-m mod] [-r fps] [-s] [-h] [-v]\n" \
     "Full-screen pinch-to-zoom for X11. Run it once (e.g. from your i3 config), then\n" \
     "pinch out on the touchpad to zoom around the pointer and pinch in to go back.\n\n" \
+    "  -b name  x11, hyprland, gnome or kde (default: detected from the session)\n" \
     "  -m mod   only zoom when pinching while holding mod (super, alt, ctrl or shift);\n" \
     "           plain pinches then go to apps (e.g. browser zoom). Default: every pinch\n" \
     "  -r fps   max redraw rate while zoomed (1-1000, default: monitor refresh rate)\n" \
     "  -s       smooth (bilinear) scaling instead of sharp pixels\n" \
     "  -h       show this help\n" \
     "  -v       show version\n\n" \
-    "While zoomed, Escape leaves zoom (the key still reaches the app).\n\n" \
-    "signals:  SIGUSR1 zoom in, SIGUSR2 zoom out (bind to keys with pkill -USR1 i3-zoomer)\n"
+    "While zoomed, Escape leaves zoom on X11 (the key still reaches the app).\n" \
+    "Wayland needs `libinput debug-events` and membership of the input group.\n\n" \
+    "signals:  SIGUSR1 zoom in, SIGUSR2 zoom out, SIGHUP reset\n" \
+    "          (bind to keys with e.g. pkill -USR1 i3-zoomer)\n"
 
 typedef struct {
     Window id;
@@ -90,9 +102,12 @@ static void raw_events(int on) {
 }
 
 
-static volatile sig_atomic_t sig_in, sig_out, sig_quit;
+static volatile sig_atomic_t sig_in, sig_out, sig_reset, sig_quit;
 static void on_sig(int s) {
-    if (s == SIGUSR1) sig_in++; else if (s == SIGUSR2) sig_out++; else sig_quit = 1;
+    if (s == SIGUSR1) sig_in++;
+    else if (s == SIGUSR2) sig_out++;
+    else if (s == SIGHUP) sig_reset = 1;
+    else sig_quit = 1;
 }
 /* Windows vanish between requests all the time; those errors are expected.
  * We remember the last error so critical calls can be checked with xcheck(). */
@@ -401,6 +416,266 @@ static void handle(XEvent *e, double *pinch_base) {
     }
 }
 
+/* ======================================================================== Wayland ===
+ * Wayland has no protocol for a client to read the screen and cover it with an
+ * input-transparent overlay, so the X11 approach can't work. Instead:
+ *   input: pinch gestures from `libinput debug-events` (needs the input group);
+ *   output: the compositor's built-in zoom, which is smooth and follows the pointer.
+ * Sway and other plain wlroots compositors have no zoom to drive, so they're refused. */
+enum { WB_HYPRLAND, WB_GNOME, WB_KDE };
+static int wl_backend;
+static double wl_applied = 1, wl_last_apply;
+static int kde_steps, gnome_on;
+static char hypr_sock[sizeof(((struct sockaddr_un *)0)->sun_path)];
+#define KDE_STEP 1.2          /* KWin zoom effect's default zoom factor per step */
+
+static int run_cmd(char *const argv[]) {
+    pid_t p = fork();
+    if (p == 0) {
+        int fd = open("/dev/null", O_WRONLY);
+        if (fd >= 0) dup2(fd, 1);
+        execvp(argv[0], argv);
+        _exit(127);
+    }
+    if (p < 0) return -1;
+    int st;
+    while (waitpid(p, &st, 0) < 0) if (errno != EINTR) return -1;
+    return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+}
+
+static int hypr_init(void) {
+    const char *sig = getenv("HYPRLAND_INSTANCE_SIGNATURE"), *rt = getenv("XDG_RUNTIME_DIR");
+    if (!sig || !*sig || strchr(sig, '/')) return -1;
+    int n = -1;
+    if (rt && *rt) {
+        n = snprintf(hypr_sock, sizeof hypr_sock, "%s/hypr/%s/.socket.sock", rt, sig);
+        if (n > 0 && n < (int)sizeof hypr_sock && access(hypr_sock, F_OK) == 0) return 0;
+    }
+    n = snprintf(hypr_sock, sizeof hypr_sock, "/tmp/hypr/%s/.socket.sock", sig);   /* Hyprland < 0.40 */
+    return (n > 0 && n < (int)sizeof hypr_sock && access(hypr_sock, F_OK) == 0) ? 0 : -1;
+}
+
+static int hypr_cmd(const char *cmd) {
+    struct sockaddr_un a = {.sun_family = AF_UNIX};
+    memcpy(a.sun_path, hypr_sock, sizeof a.sun_path);
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return -1;
+    char reply[64] = {0};
+    int ok = connect(fd, (struct sockaddr *)&a, sizeof a) == 0 &&
+             write(fd, cmd, strlen(cmd)) == (ssize_t)strlen(cmd) &&
+             read(fd, reply, sizeof reply - 1) > 0 && !strncmp(reply, "ok", 2);
+    close(fd);
+    return ok ? 0 : -1;
+}
+
+static void kde_shortcut(const char *name) {
+    char arg[64];
+    snprintf(arg, sizeof arg, "string:%s", name);
+    char *argv[] = {"dbus-send", "--session", "--type=method_call", "--dest=org.kde.kglobalaccel",
+                    "/component/kwin", "org.kde.kglobalaccel.Component.invokeShortcut", arg, NULL};
+    if (run_cmd(argv) != 0) fprintf(stderr, "i3-zoomer: dbus-send %s failed\n", name);
+}
+
+static void gsettings_set(const char *schema, const char *key, const char *val) {
+    char *argv[] = {"gsettings", "set", (char *)schema, (char *)key, (char *)val, NULL};
+    if (run_cmd(argv) != 0) fprintf(stderr, "i3-zoomer: gsettings set %s %s failed\n", key, val);
+}
+
+/* Push zoom z to the compositor. Spawning helpers (GNOME, KDE) is throttled to 20/s
+ * unless final. Returns 1 if a newer value is still waiting to be pushed. */
+static int wl_apply(double z, int final) {
+    if (fabs(z - wl_applied) < 1e-3) return 0;
+    double t = now();
+    if (!final && wl_backend != WB_HYPRLAND && t - wl_last_apply < 0.05) return 1;
+    wl_last_apply = t;
+    char v[400];
+    switch (wl_backend) {
+    case WB_HYPRLAND:
+        snprintf(v, sizeof v, "keyword cursor:zoom_factor %.3f", z);
+        if (hypr_cmd(v) != 0) fputs("i3-zoomer: Hyprland didn't accept the zoom command\n", stderr);
+        break;
+    case WB_GNOME:
+        if (z > 1.001) {
+            if (!gnome_on) {
+                gsettings_set("org.gnome.desktop.a11y.applications", "screen-magnifier-enabled", "true");
+                gnome_on = 1;
+            }
+            snprintf(v, sizeof v, "%.2f", z);
+            gsettings_set("org.gnome.desktop.a11y.magnifier", "mag-factor", v);
+        } else if (gnome_on) {
+            gsettings_set("org.gnome.desktop.a11y.magnifier", "mag-factor", "1.0");
+            gsettings_set("org.gnome.desktop.a11y.applications", "screen-magnifier-enabled", "false");
+            gnome_on = 0;
+        }
+        break;
+    case WB_KDE: {   /* KWin zooms in fixed steps; follow the pinch step by step */
+        int want = z <= 1.001 ? 0 : (int)lround(log(z) / log(KDE_STEP));
+        if (want == 0 && kde_steps != 0) { kde_shortcut("view_actual_size"); kde_steps = 0; }
+        while (kde_steps < want) { kde_shortcut("view_zoom_in"); kde_steps++; }
+        while (kde_steps > want) { kde_shortcut("view_zoom_out"); kde_steps--; }
+        break;
+    }
+    }
+    wl_applied = z;
+    return 0;
+}
+
+/* One line of `libinput debug-events` output, e.g.
+ *  " event7   GESTURE_PINCH_UPDATE    +1.234s	2  0.12/ 0.34 ( 0.20/ 0.50 unaccelerated)  1.23 @  0.45"
+ * The pinch scale (relative to the gesture start) is the number before '@'. */
+static int li_devices;   /* DEVICE_ADDED lines seen: 0 means libinput can't open anything */
+static void wl_line(const char *l, double *base) {
+    if (strstr(l, "DEVICE_ADDED")) {
+        li_devices++;
+    } else if (strstr(l, "GESTURE_PINCH_BEGIN")) {
+        *base = zoom;
+    } else if (strstr(l, "GESTURE_PINCH_UPDATE")) {
+        const char *at = strrchr(l, '@');
+        if (!at) return;
+        const char *p = at;
+        while (p > l && p[-1] == ' ') p--;
+        while (p > l && p[-1] != ' ' && p[-1] != '\t') p--;
+        char *end;
+        double sc = strtod(p, &end);
+        if (end == p || !isfinite(sc) || sc <= 0) return;
+        zoom = *base * sc;
+        if (zoom > ZOOM_MAX) zoom = ZOOM_MAX;
+        if (zoom < 1) zoom = 1;
+    } else if (strstr(l, "GESTURE_PINCH_END")) {
+        if (zoom < 1.1) zoom = 1;
+        wl_apply(zoom, 1);
+    }
+}
+
+static pid_t li_pid;
+static int li_start(void) {
+    const char *cmd = getenv("I3_ZOOMER_LIBINPUT_CMD");   /* tests feed recorded events */
+    if (!cmd || !*cmd) cmd = "exec libinput debug-events";
+    int p[2];
+    if (pipe(p) < 0) return -1;
+    li_pid = fork();
+    if (li_pid == 0) {
+        setpgid(0, 0);
+        dup2(p[1], 1);
+        close(p[0]); close(p[1]);
+        execl("/bin/sh", "sh", "-c", cmd, (char *)NULL);
+        _exit(127);
+    }
+    close(p[1]);
+    if (li_pid < 0) { close(p[0]); return -1; }
+    fcntl(p[0], F_SETFD, FD_CLOEXEC);
+    return p[0];
+}
+
+static int wl_main(const char *backend) {
+    if (!strcmp(backend, "hyprland")) {
+        wl_backend = WB_HYPRLAND;
+        if (hypr_init() != 0) { fputs("i3-zoomer: can't find the Hyprland IPC socket "
+                                      "(is HYPRLAND_INSTANCE_SIGNATURE set?)\n", stderr); return 1; }
+    } else if (!strcmp(backend, "gnome")) wl_backend = WB_GNOME;
+    else if (!strcmp(backend, "kde")) wl_backend = WB_KDE;
+    else { fprintf(stderr, "i3-zoomer: unknown backend '%s'\n", backend); return 1; }
+
+    /* single instance */
+    char lockp[512];
+    const char *rt = getenv("XDG_RUNTIME_DIR");
+    if (rt && *rt) snprintf(lockp, sizeof lockp, "%s/i3-zoomer.lock", rt);
+    else snprintf(lockp, sizeof lockp, "/tmp/i3-zoomer-%u.lock", (unsigned)getuid());
+    int lk = open(lockp, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    if (lk < 0 || flock(lk, LOCK_EX | LOCK_NB) != 0) { fputs("i3-zoomer: already running\n", stderr); return 1; }
+
+    struct sigaction sa = {.sa_handler = on_sig};
+    sigaction(SIGUSR1, &sa, NULL); sigaction(SIGUSR2, &sa, NULL); sigaction(SIGHUP, &sa, NULL);
+    sigaction(SIGINT, &sa, NULL); sigaction(SIGTERM, &sa, NULL);
+    signal(SIGPIPE, SIG_IGN);
+
+    int fd = li_start();
+    if (fd < 0) { perror("i3-zoomer: starting libinput"); return 1; }
+
+    char buf[16384];
+    size_t len = 0;
+    double base = 1, deadline = now() + 3;   /* libinput must report devices by then */
+    int pending = 0, rc = 0;
+    static const char hint[] =
+        "  Install libinput's tools (Debian/Ubuntu: libinput-tools, Arch/Fedora: libinput) and\n"
+        "  add yourself to the input group: sudo usermod -aG input $USER, then log out and in.\n";
+    while (!sig_quit) {
+        while (sig_in)  { sig_in--;  zoom = fmin(zoom * 1.5, ZOOM_MAX); pending = wl_apply(zoom, 1); }
+        while (sig_out) { sig_out--; zoom = zoom / 1.5 < 1.1 ? 1 : zoom / 1.5; pending = wl_apply(zoom, 1); }
+        if (sig_reset)  { sig_reset = 0; zoom = 1; pending = wl_apply(zoom, 1); }
+
+        int timeout = pending ? 50 : -1;
+        if (!li_devices) {
+            int left = (int)ceil((deadline - now()) * 1000);
+            if (left <= 0) {
+                fprintf(stderr, "i3-zoomer: libinput sees no input devices (no permission?).\n%s", hint);
+                rc = 1;
+                break;
+            }
+            if (timeout < 0 || left < timeout) timeout = left;
+        }
+        struct pollfd p = {fd, POLLIN, 0};
+        int r = poll(&p, 1, timeout);
+        if (r < 0) { if (errno == EINTR) continue; break; }
+        if (r == 0) { pending = wl_apply(zoom, 0); continue; }
+
+        if (len >= sizeof buf - 1) len = 0;   /* absurdly long line: drop it */
+        ssize_t n = read(fd, buf + len, sizeof buf - 1 - len);
+        if (n < 0) { if (errno == EINTR) continue; break; }
+        if (n == 0) {
+            fprintf(stderr, "i3-zoomer: `libinput debug-events` stopped.\n%s", hint);
+            rc = 1;
+            break;
+        }
+        len += n;
+        buf[len] = 0;
+        char *line = buf, *nl;
+        while ((nl = strchr(line, '\n'))) { *nl = 0; wl_line(line, &base); line = nl + 1; }
+        len = strlen(line);
+        memmove(buf, line, len + 1);
+        pending = wl_apply(zoom, 0);
+    }
+    zoom = 1;
+    wl_apply(1, 1);                           /* leave the compositor unzoomed */
+    if (li_pid > 0) { kill(-li_pid, SIGTERM); waitpid(li_pid, NULL, 0); }
+    return rc;
+}
+
+/* x11 unless this is a Wayland session; NULL for an unsupported Wayland compositor. */
+static const char *detect_backend(void) {
+    const char *wd = getenv("WAYLAND_DISPLAY"), *st = getenv("XDG_SESSION_TYPE");
+    if (!(wd && *wd) && !(st && !strcmp(st, "wayland"))) return "x11";
+    const char *hy = getenv("HYPRLAND_INSTANCE_SIGNATURE");
+    if (hy && *hy) return "hyprland";
+    const char *de = getenv("XDG_CURRENT_DESKTOP");
+    if (de && strstr(de, "GNOME")) return "gnome";
+    if (de && strstr(de, "KDE")) return "kde";
+    return NULL;
+}
+
+/* Passive pinch grab on root for one device id. With mod, grab mod plus every
+ * Caps/Num Lock combination so the locks don't matter. Returns 1 on success. */
+static int grab_pinch(int dev, unsigned char *mask, int masklen, unsigned mod) {
+    XIEventMask em = {dev, masklen, mask};
+    XIGrabModifiers mods[4] = {{XIAnyModifier, 0}};
+    int n = 1;
+    if (mod) {
+        unsigned locks[4] = {0, LockMask, Mod2Mask, LockMask | Mod2Mask};
+        for (int i = 0; i < 4; i++) mods[i] = (XIGrabModifiers){(int)(mod | locks[i]), 0};
+        n = 4;
+    }
+    xcheck();
+    int r = XIGrabPinchGestureBegin(dpy, dev, root, XIGrabModeAsync, XIGrabModeAsync, False, &em, n, mods);
+    int bad = 0;
+    for (int i = 0; i < n; i++) bad |= mods[i].status;
+    if (r != 0 || bad || xcheck()) {
+        XIUngrabPinchGestureBegin(dpy, dev, root, n, mods);
+        xcheck();
+        return 0;
+    }
+    return 1;
+}
+
 /* Highest refresh rate of any active CRTC, so the magnified view keeps up with the
  * display. Falls back to 60 Hz. */
 static double refresh_rate(void) {
@@ -426,6 +701,7 @@ static double refresh_rate(void) {
 int main(int argc, char **argv) {
     double fps = 0;                    /* 0: use the monitor refresh rate */
     unsigned grab_mod = 0;             /* 0: every pinch */
+    const char *backend = NULL;        /* NULL: detect */
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "-r") && i + 1 < argc) {
             char *end; errno = 0;
@@ -443,11 +719,24 @@ int main(int argc, char **argv) {
             else { fputs("i3-zoomer: -m wants super, alt, ctrl or shift\n", stderr); return 1; }
         }
         else if (!strcmp(argv[i], "-s")) filter_smooth = 1;
+        else if ((!strcmp(argv[i], "-b") || !strcmp(argv[i], "--backend")) && i + 1 < argc) backend = argv[++i];
         else if (!strcmp(argv[i], "-p")) ; /* compat: pinch is always on */
         else if (!strcmp(argv[i], "-v") || !strcmp(argv[i], "--version")) { puts("i3-zoomer " I3_ZOOMER_VERSION); return 0; }
         else if (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")) { fputs(USAGE, stdout); return 0; }
         else { fputs(USAGE, stderr); return 1; }
     }
+    if (!backend) backend = detect_backend();
+    if (!backend) {
+        fputs("i3-zoomer: this Wayland compositor isn't supported. Wayland doesn't let apps\n"
+              "  magnify the screen, so i3-zoomer drives the compositor's own zoom: supported are\n"
+              "  Hyprland, GNOME and KDE Plasma (or force one with -b). Sway has no zoom feature.\n", stderr);
+        return 1;
+    }
+    if (strcmp(backend, "x11")) {
+        if (grab_mod) { fputs("i3-zoomer: -m only works on X11 (Wayland hides key state)\n", stderr); return 1; }
+        return wl_main(backend);
+    }
+
     dpy = XOpenDisplay(NULL);
     if (!dpy) { fputs("i3-zoomer: cannot open display\n", stderr); return 1; }
     XSetErrorHandler(on_xerr);
@@ -483,29 +772,26 @@ int main(int argc, char **argv) {
     /* Passive grab on root: every touchpad pinch comes to us. */
     unsigned char m[XIMaskLen(XI_LASTEVENT)] = {0};
     XISetMask(m, XI_GesturePinchBegin); XISetMask(m, XI_GesturePinchUpdate); XISetMask(m, XI_GesturePinchEnd);
-    XIEventMask em = {XIAllMasterDevices, sizeof m, m};
-    /* With -m, grab mod plus every Caps/Num Lock combination so the locks don't matter. */
-    XIGrabModifiers mods[4] = {{XIAnyModifier, 0}};
-    int nmods = 1;
-    if (grab_mod) {
-        unsigned locks[4] = {0, LockMask, Mod2Mask, LockMask | Mod2Mask};
-        for (int i = 0; i < 4; i++) mods[i] = (XIGrabModifiers){(int)(grab_mod | locks[i]), 0};
-        nmods = 4;
-    }
-    xcheck();
-    int gr = XIGrabPinchGestureBegin(dpy, XIAllMasterDevices, root, XIGrabModeAsync, XIGrabModeAsync, False, &em, nmods, mods);
-    int bad = 0;
-    for (int i = 0; i < nmods; i++) bad |= mods[i].status;
-    if (gr != 0 || bad || xcheck()) {
+    /* Grabbing only the master pointer is not enough: apps that select gesture events on
+     * the touchpad (slave) device itself, as browsers do, would still get every pinch and
+     * zoom along with us. A grab on XIAllDevices also covers the slave, so the pinch is
+     * ours alone. Modifier state is tracked on master devices, so with -m we keep the
+     * master grab too. Both grabs firing for one pinch is harmless: the zoom is computed
+     * from the gesture's absolute scale, so a duplicate event changes nothing. */
+    int all_ok = grab_pinch(XIAllDevices, m, sizeof m, grab_mod);
+    int master_ok = (!all_ok || grab_mod) ? grab_pinch(XIAllMasterDevices, m, sizeof m, grab_mod) : 0;
+    if (!all_ok && !master_ok) {
         fputs("i3-zoomer: cannot grab touchpad pinch (another program holds it?)\n", stderr); return 1;
     }
+    if (!all_ok) fputs("i3-zoomer: warning: could only grab pinch on the master pointer; "
+                       "some apps may zoom along\n", stderr);
     XSelectInput(dpy, root, SubstructureNotifyMask | StructureNotifyMask);
     esc_key = XKeysymToKeycode(dpy, XK_Escape);
     if (fps == 0) fps = refresh_rate();
 
     struct sigaction sa = {.sa_handler = on_sig};
     sigaction(SIGUSR1, &sa, NULL); sigaction(SIGUSR2, &sa, NULL);
-    sigaction(SIGINT, &sa, NULL); sigaction(SIGTERM, &sa, NULL);
+    sigaction(SIGINT, &sa, NULL); sigaction(SIGTERM, &sa, NULL); sigaction(SIGHUP, &sa, NULL);
     struct sigaction al = {.sa_handler = on_alarm};
     sigaction(SIGALRM, &al, NULL);
 
@@ -515,6 +801,7 @@ int main(int argc, char **argv) {
     while (!sig_quit) {
         while (sig_in)  { sig_in--;  if (!zoomed) { zoom = target = 1; zoom_on(); } target *= 1.5; }
         while (sig_out) { sig_out--; target /= 1.5; }
+        if (sig_reset) { sig_reset = 0; target = 1; }
         if (target > ZOOM_MAX) target = ZOOM_MAX;
         if (target < 1) target = 1;
 

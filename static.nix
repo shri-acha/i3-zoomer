@@ -3,7 +3,7 @@
 let s = pkgs.pkgsStatic; in
 s.stdenv.mkDerivation {
   pname = "i3-zoomer-static";
-  version = "0.4.0";
+  version = "0.5.0";
   src = ./.;
   nativeBuildInputs = [ s.buildPackages.pkg-config ];
   buildInputs = with s; [ libx11 libxrender libxi libxcomposite libxdamage libxfixes libxext libxrandr ];
