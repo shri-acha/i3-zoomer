@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.4.0 (2026-12-27)
+- `-m super|alt|ctrl|shift`: only zoom on modifier+pinch, so plain pinches reach apps again.
+- Escape is observed instead of grabbed: it leaves zoom and still reaches the focused app.
+- Redraws only when something changes and wakes instantly on pointer motion; still screens cost 0% CPU even while zoomed.
+- Redraw rate follows the monitor refresh rate (was a fixed 60 fps); `-r` still overrides it.
+- Keyboard zoom steps and Escape animate smoothly (pinch stays 1:1).
+- `-s` for smooth (bilinear) scaling.
+- Pointer warps (e.g. i3 focus changes) are tracked.
+
 ## 0.3.0 (2026-12-27)
 - MIT license, Makefile with `install`, `--help` / `--version`.
 - Press `Esc` while zoomed to leave zoom.

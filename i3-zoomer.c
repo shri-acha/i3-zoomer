@@ -7,6 +7,8 @@
  * real pixel there, so clicks land exactly where you see them.
  * When not zoomed, nothing is redirected and i3-zoomer sleeps in XNextEvent (0% CPU).
  *
+ * The cursor is the real hardware cursor at normal size; it always points at the
+ * right pixel because the zoom is centred on it. Escape leaves zoom (and still reaches the focused app).
  * Signals: USR1 zoom in, USR2 zoom out (for i3 key bindings), INT/TERM quit.
  *
  * Safety: if i3-zoomer dies for any reason, the X server drops its redirection and the
@@ -35,17 +37,20 @@
 #include <unistd.h>
 
 #ifndef I3_ZOOMER_VERSION
-#define I3_ZOOMER_VERSION "0.3.0"
+#define I3_ZOOMER_VERSION "0.4.0"
 #endif
 
 #define USAGE \
-    "usage: i3-zoomer [-r fps] [-h] [-v]\n" \
+    "usage: i3-zoomer [-m mod] [-r fps] [-s] [-h] [-v]\n" \
     "Full-screen pinch-to-zoom for X11. Run it once (e.g. from your i3 config), then\n" \
     "pinch out on the touchpad to zoom around the pointer and pinch in to go back.\n\n" \
-    "  -r fps   max redraw rate while zoomed (1-1000, default 60)\n" \
+    "  -m mod   only zoom when pinching while holding mod (super, alt, ctrl or shift);\n" \
+    "           plain pinches then go to apps (e.g. browser zoom). Default: every pinch\n" \
+    "  -r fps   max redraw rate while zoomed (1-1000, default: monitor refresh rate)\n" \
+    "  -s       smooth (bilinear) scaling instead of sharp pixels\n" \
     "  -h       show this help\n" \
     "  -v       show version\n\n" \
-    "While zoomed, Escape leaves zoom.\n\n" \
+    "While zoomed, Escape leaves zoom (the key still reaches the app).\n\n" \
     "signals:  SIGUSR1 zoom in, SIGUSR2 zoom out (bind to keys with pkill -USR1 i3-zoomer)\n"
 
 typedef struct {
@@ -66,20 +71,24 @@ static Picture wallpic, backpic, cowpic;   /* wallpic: root wallpaper pixmap, or
 static Pixmap backpix;
 static int zoomed, tree_dirty, need_redraw;
 static KeyCode esc_key;
+static int filter_smooth;
+static const char *filter_name(void) { return filter_smooth ? FilterBilinear : FilterNearest; }
 static int xcheck(void);
 
-/* While zoomed, Escape (with any modifiers) leaves zoom. Grabbed only while zoomed,
- * so Escape works normally in apps the rest of the time. */
-static void esc_grab(int on) {
-    if (!esc_key) return;
-    if (on) {
-        XGrabKey(dpy, esc_key, AnyModifier, root, False, GrabModeAsync, GrabModeAsync);
-        if (xcheck()) fputs("i3-zoomer: warning: Escape is grabbed by another program\n", stderr);
-    } else {
-        XUngrabKey(dpy, esc_key, AnyModifier, root);
-    }
+/* zoom is what is drawn; target is where keyboard/Escape steps animate to.
+ * Pinch sets both, so it stays 1:1 with the fingers. */
+static double zoom = 1, target = 1;
+
+/* While zoomed we listen to raw pointer motion (to redraw the instant the pointer moves)
+ * and raw key presses (Escape leaves zoom). Raw events are only observed, never grabbed,
+ * so the keys still reach the focused app. */
+static void raw_events(int on) {
+    unsigned char m[XIMaskLen(XI_LASTEVENT)] = {0};
+    if (on) { XISetMask(m, XI_RawMotion); XISetMask(m, XI_RawKeyPress); }
+    XIEventMask em = {XIAllMasterDevices, sizeof m, m};
+    XISelectEvents(dpy, root, &em, 1);
 }
-static double zoom = 1;
+
 
 static volatile sig_atomic_t sig_in, sig_out, sig_quit;
 static void on_sig(int s) {
@@ -92,6 +101,7 @@ static int on_xerr(Display *d, XErrorEvent *e) { (void)d; xerr_code = e->error_c
 static int xcheck(void) { XSync(dpy, False); int c = xerr_code; xerr_code = 0; return c; }
 
 #define WATCHDOG_SECS 2
+#define ZOOM_MAX 16.0
 static void on_alarm(int s) { (void)s; _exit(3); }   /* async-signal-safe; server restores screen */
 
 static double now(void) {
@@ -166,7 +176,7 @@ static void ensure_pic(Win *w) {
     w->pix = XCompositeNameWindowPixmap(dpy, w->id);
     if (!w->pix) return;
     w->pic = XRenderCreatePicture(dpy, w->pix, w->fmt, 0, NULL);
-    XRenderSetPictureFilter(dpy, w->pic, FilterNearest, NULL, 0);
+    XRenderSetPictureFilter(dpy, w->pic, filter_name(), NULL, 0);
 }
 
 /* Draw one monitor's area. Screen point p shows source c + (p - c)/z: the pixel under
@@ -249,7 +259,7 @@ static Picture wallpaper_picture(XRenderPictFormat *fmt) {
         Pixmap pm = *(Pixmap *)data;
         XRenderPictureAttributes pa = {.repeat = RepeatNormal};
         p = XRenderCreatePicture(dpy, pm, fmt, CPRepeat, &pa);
-        XRenderSetPictureFilter(dpy, p, FilterNearest, NULL, 0);
+        XRenderSetPictureFilter(dpy, p, filter_name(), NULL, 0);
         if (xcheck()) p = 0;   /* stale/odd pixmap: just use black */
     }
     if (data) XFree(data);
@@ -295,7 +305,7 @@ static void zoom_on(void) {
     XUngrabServer(dpy);
     XSync(dpy, False);
     need_redraw = 0;
-    esc_grab(1);
+    raw_events(1);
     alarm(WATCHDOG_SECS);
     return;
 
@@ -312,9 +322,11 @@ fail:
  * screen, then unredirect and drop the overlay in one grabbed step. */
 static void zoom_off(void) {
     if (!zoomed) return;
-    zoom = 1;
+    zoom = target = 1;
     if (tree_dirty) rebuild_tree();
-    draw(0, 0);
+    int cx = 0, cy = 0;
+    query_pointer(&cx, &cy);
+    draw(cx, cy);                     /* exact 1x frame */
     XGrabServer(dpy);
     XCompositeUnredirectSubwindows(dpy, root, CompositeRedirectManual);
     XSync(dpy, False);
@@ -327,7 +339,7 @@ static void zoom_off(void) {
     XFreePixmap(dpy, backpix);
     wallpic = backpic = cowpic = 0; backpix = 0;
     cow = 0; zoomed = 0;
-    esc_grab(0);
+    raw_events(0);
     alarm(0);
     XSync(dpy, False);
 }
@@ -335,14 +347,22 @@ static void zoom_off(void) {
 static void handle(XEvent *e, double *pinch_base) {
     if (e->type == GenericEvent && e->xcookie.extension == xi_op) {
         if (!XGetEventData(dpy, &e->xcookie)) return;
-        XIGesturePinchEvent *g = e->xcookie.data;
-        if (g->evtype == XI_GesturePinchBegin) *pinch_base = zoom;
-        if (isfinite(g->scale) && g->scale > 0) zoom = *pinch_base * g->scale;
-        if (zoom > 16) zoom = 16;
-        if (zoom < 1) zoom = 1;
-        if (!zoomed && zoom > 1.03) zoom_on();
-        if (g->evtype == XI_GesturePinchEnd && zoom < 1.1) zoom_off();
-        need_redraw = 1;
+        int t = e->xcookie.evtype;
+        if (t == XI_RawKeyPress) {
+            if (zoomed && ((XIRawEvent *)e->xcookie.data)->detail == esc_key) target = 1;
+        } else if (t == XI_RawMotion) {
+            need_redraw = 1;
+        } else if (t == XI_GesturePinchBegin || t == XI_GesturePinchUpdate || t == XI_GesturePinchEnd) {
+            XIGesturePinchEvent *g = e->xcookie.data;
+            if (t == XI_GesturePinchBegin) *pinch_base = zoom;
+            if (isfinite(g->scale) && g->scale > 0) zoom = *pinch_base * g->scale;
+            if (zoom > ZOOM_MAX) zoom = ZOOM_MAX;
+            if (zoom < 1) zoom = 1;
+            target = zoom;
+            if (!zoomed && zoom > 1.03) zoom_on();
+            if (t == XI_GesturePinchEnd && zoom < 1.1) zoom_off();
+            need_redraw = 1;
+        }
         XFreeEventData(dpy, &e->xcookie);
         return;
     }
@@ -375,17 +395,37 @@ static void handle(XEvent *e, double *pinch_base) {
             }
         tree_dirty = 1;   /* may also be a restack */
         break;
-    case KeyPress:
-        if (e->xkey.keycode == esc_key) zoom_off();
-        break;
     case MapNotify: case UnmapNotify: case DestroyNotify: case ReparentNotify: case CirculateNotify:
         tree_dirty = 1;
         break;
     }
 }
 
+/* Highest refresh rate of any active CRTC, so the magnified view keeps up with the
+ * display. Falls back to 60 Hz. */
+static double refresh_rate(void) {
+    double best = 0;
+    XRRScreenResources *res = XRRGetScreenResourcesCurrent(dpy, root);
+    if (!res) return 60;
+    for (int c = 0; c < res->ncrtc; c++) {
+        XRRCrtcInfo *ci = XRRGetCrtcInfo(dpy, res, res->crtcs[c]);
+        if (!ci) continue;
+        for (int m = 0; ci->mode && m < res->nmode; m++) {
+            XRRModeInfo *mi = &res->modes[m];
+            if (mi->id == ci->mode && mi->hTotal && mi->vTotal) {
+                double hz = (double)mi->dotClock / ((double)mi->hTotal * mi->vTotal);
+                if (hz > best) best = hz;
+            }
+        }
+        XRRFreeCrtcInfo(ci);
+    }
+    XRRFreeScreenResources(res);
+    return (best >= 20 && best <= 1000) ? best : 60;
+}
+
 int main(int argc, char **argv) {
-    double fps = 60;
+    double fps = 0;                    /* 0: use the monitor refresh rate */
+    unsigned grab_mod = 0;             /* 0: every pinch */
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "-r") && i + 1 < argc) {
             char *end; errno = 0;
@@ -394,6 +434,15 @@ int main(int argc, char **argv) {
                 fputs("i3-zoomer: -r wants a number between 1 and 1000\n", stderr); return 1;
             }
         }
+        else if (!strcmp(argv[i], "-m") && i + 1 < argc) {
+            const char *m = argv[++i];
+            if (!strcmp(m, "super") || !strcmp(m, "mod4")) grab_mod = Mod4Mask;
+            else if (!strcmp(m, "alt") || !strcmp(m, "mod1")) grab_mod = Mod1Mask;
+            else if (!strcmp(m, "ctrl") || !strcmp(m, "control")) grab_mod = ControlMask;
+            else if (!strcmp(m, "shift")) grab_mod = ShiftMask;
+            else { fputs("i3-zoomer: -m wants super, alt, ctrl or shift\n", stderr); return 1; }
+        }
+        else if (!strcmp(argv[i], "-s")) filter_smooth = 1;
         else if (!strcmp(argv[i], "-p")) ; /* compat: pinch is always on */
         else if (!strcmp(argv[i], "-v") || !strcmp(argv[i], "--version")) { puts("i3-zoomer " I3_ZOOMER_VERSION); return 0; }
         else if (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")) { fputs(USAGE, stdout); return 0; }
@@ -435,14 +484,24 @@ int main(int argc, char **argv) {
     unsigned char m[XIMaskLen(XI_LASTEVENT)] = {0};
     XISetMask(m, XI_GesturePinchBegin); XISetMask(m, XI_GesturePinchUpdate); XISetMask(m, XI_GesturePinchEnd);
     XIEventMask em = {XIAllMasterDevices, sizeof m, m};
-    XIGrabModifiers mods = {XIAnyModifier, 0};
+    /* With -m, grab mod plus every Caps/Num Lock combination so the locks don't matter. */
+    XIGrabModifiers mods[4] = {{XIAnyModifier, 0}};
+    int nmods = 1;
+    if (grab_mod) {
+        unsigned locks[4] = {0, LockMask, Mod2Mask, LockMask | Mod2Mask};
+        for (int i = 0; i < 4; i++) mods[i] = (XIGrabModifiers){(int)(grab_mod | locks[i]), 0};
+        nmods = 4;
+    }
     xcheck();
-    int gr = XIGrabPinchGestureBegin(dpy, XIAllMasterDevices, root, XIGrabModeAsync, XIGrabModeAsync, False, &em, 1, &mods);
-    if (gr != 0 || mods.status != 0 || xcheck()) {
+    int gr = XIGrabPinchGestureBegin(dpy, XIAllMasterDevices, root, XIGrabModeAsync, XIGrabModeAsync, False, &em, nmods, mods);
+    int bad = 0;
+    for (int i = 0; i < nmods; i++) bad |= mods[i].status;
+    if (gr != 0 || bad || xcheck()) {
         fputs("i3-zoomer: cannot grab touchpad pinch (another program holds it?)\n", stderr); return 1;
     }
     XSelectInput(dpy, root, SubstructureNotifyMask | StructureNotifyMask);
     esc_key = XKeysymToKeycode(dpy, XK_Escape);
+    if (fps == 0) fps = refresh_rate();
 
     struct sigaction sa = {.sa_handler = on_sig};
     sigaction(SIGUSR1, &sa, NULL); sigaction(SIGUSR2, &sa, NULL);
@@ -450,13 +509,14 @@ int main(int argc, char **argv) {
     struct sigaction al = {.sa_handler = on_alarm};
     sigaction(SIGALRM, &al, NULL);
 
-    double frame = 1.0 / fps, next = now(), pinch_base = 1;
+    double frame = 1.0 / fps, last_draw = 0, pinch_base = 1;
     int lx = -1, ly = -1, xfd = ConnectionNumber(dpy);
 
     while (!sig_quit) {
-        while (sig_in)  { sig_in--;  if (!zoomed) { zoom = 1; zoom_on(); } zoom *= 1.5; need_redraw = 1; }
-        while (sig_out) { sig_out--; zoom /= 1.5; need_redraw = 1; if (zoom < 1.1) zoom_off(); }
-        if (zoom > 16) zoom = 16;
+        while (sig_in)  { sig_in--;  if (!zoomed) { zoom = target = 1; zoom_on(); } target *= 1.5; }
+        while (sig_out) { sig_out--; target /= 1.5; }
+        if (target > ZOOM_MAX) target = ZOOM_MAX;
+        if (target < 1) target = 1;
 
         while (XPending(dpy)) {
             XEvent e;
@@ -470,18 +530,35 @@ int main(int argc, char **argv) {
         }
         if (tree_dirty) rebuild_tree();
 
-        Window r, c; int cx, cy, x, y; unsigned mm;
-        XQueryPointer(dpy, root, &r, &c, &cx, &cy, &x, &y, &mm);
-        if (cx != lx || cy != ly) { need_redraw = 1; lx = cx; ly = cy; }
-        if (need_redraw) { draw(cx, cy); need_redraw = 0; }
-        XSync(dpy, False);          /* bound latency; also proves the server is responding */
+        /* keyboard / Escape steps glide to the target (~150 ms) */
+        int animating = fabs(target - zoom) > 1e-3;
+        if (animating) {
+            zoom += (target - zoom) * 0.3;
+            if (fabs(target - zoom) < 0.01) zoom = target;
+            need_redraw = 1;
+        }
+        if (zoom <= 1.0 + 1e-3 && target <= 1.0) { zoom_off(); continue; }
+
+        /* raw motion wakes us instantly; this also catches warps (no raw event) */
+        int cx, cy;
+        if (query_pointer(&cx, &cy) && (cx != lx || cy != ly)) { lx = cx; ly = cy; need_redraw = 1; }
+
+        double t = now();
+        if (need_redraw && t - last_draw >= frame * 0.9) {
+            draw(lx, ly);
+            XSync(dpy, False);      /* bound latency; also proves the server is responding */
+            need_redraw = 0;
+            last_draw = t;
+        }
         alarm(WATCHDOG_SECS);       /* feed watchdog */
 
-        next += frame;
-        double d = next - now();
-        if (d < 0) { next = now(); d = 0; }
+        /* sleep until the next frame if something is pending, else until X traffic
+         * (pointer motion, damage, gestures) or a signal; 50 ms cap catches pointer warps */
+        int timeout = (need_redraw || animating) ? (int)ceil((last_draw + frame - now()) * 1000) : 50;
+        if (timeout < 0) timeout = 0;
+        if (XPending(dpy)) continue;
         struct pollfd p = {xfd, POLLIN, 0};
-        poll(&p, 1, (int)(d * 1000));
+        poll(&p, 1, timeout);
     }
     zoom_off();
     XCloseDisplay(dpy);

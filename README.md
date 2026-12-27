@@ -6,7 +6,7 @@
 - **Precise:** the zoom tracks the pointer proportionally, so the pixel under the cursor is always the real one. Clicks land exactly where you see them.
 - **Multi-monitor aware:** only the monitor under the pointer zooms, the others stay live at 1×, and the zoom follows the pointer across monitors.
 - **Fast:** XRender does the scaling inside the X server, and i3-zoomer redraws only when the pointer moves, the zoom changes or a window updates.
-- **Zero cost when idle:** when you're not zoomed, nothing is redirected and i3-zoomer sleeps (0% CPU).
+- **Zero cost when idle:** when you're not zoomed, nothing is redirected and i3-zoomer sleeps. While zoomed it redraws only when something changes (pointer motion wakes it instantly), at your monitor's refresh rate, so a still screen costs 0% CPU even when zoomed.
 - **One file:** a single C file of about 400 lines, with no runtime dependencies in the static build.
 
 ## Requirements
@@ -58,7 +58,7 @@ exec --no-startup-id i3-zoomer
 |---|---|
 | pinch out | zoom in around the pointer (up to 16×) |
 | pinch in and release | zoom out; back to normal below ~1.1× |
-| `Esc` (while zoomed) | leave zoom immediately |
+| `Esc` (while zoomed) | leave zoom (the key still reaches the app) |
 | `pkill -USR1 i3-zoomer` | zoom in by 1.5× |
 | `pkill -USR2 i3-zoomer` | zoom out by 1.5× |
 
@@ -69,7 +69,18 @@ bindsym $mod+equal exec --no-startup-id pkill -USR1 i3-zoomer
 bindsym $mod+minus exec --no-startup-id pkill -USR2 i3-zoomer
 ```
 
-Options: `-r fps` sets the maximum redraw rate while zoomed (default 60). `-h` shows help and `-v` shows the version.
+Keyboard zoom steps and Escape glide smoothly; pinch follows your fingers 1:1.
+
+Options:
+
+| Option | Effect |
+|---|---|
+| `-m super` | only zoom when you pinch while holding the modifier (`super`, `alt`, `ctrl` or `shift`). Plain pinches go to apps again, e.g. browser pinch-zoom |
+| `-s` | smooth (bilinear) scaling instead of sharp pixels |
+| `-r fps` | cap the redraw rate (default: your monitor's refresh rate) |
+| `-h`, `-v` | help, version |
+
+The cursor stays the real hardware cursor at normal size, so it never lags. Because the zoom is centred on it, it always points at the right pixel.
 
 ## How it works
 
@@ -97,9 +108,10 @@ The view origin is `pointer × (1 − 1/zoom)`. As a result, the screen point un
 
 ## Limitations
 
-- **App pinch gestures:** i3-zoomer takes every touchpad pinch, so in-app pinch-zoom (in browsers, for example) doesn't work while it runs.
-- **Escape while zoomed:** Escape is taken by i3-zoomer while you're zoomed in, so it exits the zoom instead of reaching the app. When you're not zoomed, Escape works normally.
-- **Cursor size:** the cursor isn't magnified, only the content.
+- **Other compositors:** X allows only one compositor at a time, so i3-zoomer can't zoom while picom or similar is running. It prints an error instead of fighting the other compositor.
+- **Wayland:** it doesn't work under Wayland, where zoom is the compositor's job (GNOME and KDE have it built in).
+- **App pinch gestures:** with the default settings every pinch zooms the screen. Use `-m super` (or another modifier) to leave plain pinches to apps.
+- **Escape:** Escape always leaves zoom. It still reaches the focused app as well, so pressing it in vim also exits zoom.
 
 ## License
 
