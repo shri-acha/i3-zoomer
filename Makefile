@@ -2,7 +2,7 @@ PREFIX  ?= /usr/local
 CC      ?= cc
 CFLAGS  ?= -O2
 CFLAGS  += -Wall -Wextra
-LIBS     = -lX11 -lXrender -lXi -lXcomposite -lXdamage -lXfixes
+LIBS     = -lX11 -lXrender -lXi -lXcomposite -lXdamage -lXfixes -lXrandr -lm
 
 i3-zoomer: i3-zoomer.c
 	$(CC) $(CFLAGS) $(CPPFLAGS) $(LDFLAGS) -o $@ i3-zoomer.c $(LIBS)

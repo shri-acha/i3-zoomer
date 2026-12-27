@@ -4,6 +4,7 @@
 
 - **Live:** videos, terminals and scrolling all keep updating while you're zoomed in.
 - **Precise:** the zoom tracks the pointer proportionally, so the pixel under the cursor is always the real one. Clicks land exactly where you see them.
+- **Multi-monitor aware:** only the monitor under the pointer zooms, the others stay live at 1×, and the zoom follows the pointer across monitors.
 - **Fast:** XRender does the scaling inside the X server, and i3-zoomer redraws only when the pointer moves, the zoom changes or a window updates.
 - **Zero cost when idle:** when you're not zoomed, nothing is redirected and i3-zoomer sleeps (0% CPU).
 - **One file:** a single C file of about 400 lines, with no runtime dependencies in the static build.
@@ -30,9 +31,9 @@ install -Dm755 i3-zoomer-x86_64-linux ~/.local/bin/i3-zoomer
 
 ```sh
 # Debian/Ubuntu
-sudo apt install build-essential libx11-dev libxrender-dev libxi-dev libxcomposite-dev libxdamage-dev libxfixes-dev
+sudo apt install build-essential libx11-dev libxrender-dev libxi-dev libxcomposite-dev libxdamage-dev libxfixes-dev libxrandr-dev
 # Arch
-sudo pacman -S base-devel libx11 libxrender libxi libxcomposite libxdamage libxfixes
+sudo pacman -S base-devel libx11 libxrender libxi libxcomposite libxdamage libxfixes libxrandr
 
 make
 sudo make install          # or: make install PREFIX=~/.local
@@ -82,6 +83,10 @@ Steps 1 and 2 happen inside a server grab, so the screen never flashes. When you
 
 The view origin is `pointer × (1 − 1/zoom)`. As a result, the screen point under the cursor always shows the content that is really there, and you can reach every edge of the screen.
 
+## Testing
+
+`tests/multimonitor.sh ./i3-zoomer` starts a headless Xvfb with two simulated monitors and checks pixels to confirm that only the monitor under the pointer zooms. It needs Xvfb, xrandr, xdotool and ImageMagick. CI runs it on every push.
+
 ## Safety
 
 - If i3-zoomer exits or crashes, the X server drops the redirection and the normal screen comes back by itself.
@@ -95,7 +100,6 @@ The view origin is `pointer × (1 − 1/zoom)`. As a result, the screen point un
 - **App pinch gestures:** i3-zoomer takes every touchpad pinch, so in-app pinch-zoom (in browsers, for example) doesn't work while it runs.
 - **Escape while zoomed:** Escape is taken by i3-zoomer while you're zoomed in, so it exits the zoom instead of reaching the app. When you're not zoomed, Escape works normally.
 - **Cursor size:** the cursor isn't magnified, only the content.
-- **Multi-monitor:** it's untested beyond a single screen; zooming covers the whole X screen.
 
 ## License
 

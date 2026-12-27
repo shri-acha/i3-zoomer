@@ -18,6 +18,7 @@
 #include <X11/Xatom.h>
 #include <X11/keysym.h>
 #include <X11/extensions/Xrender.h>
+#include <X11/extensions/Xrandr.h>
 #include <X11/extensions/Xcomposite.h>
 #include <X11/extensions/Xdamage.h>
 #include <X11/extensions/Xfixes.h>
@@ -142,13 +143,38 @@ static void rebuild_tree(void) {
     need_redraw = 1;
 }
 
-static void draw(int cx, int cy) {
-    double inv = 1.0 / zoom;
-    /* proportional tracking: view origin o = c*(1-1/z), so screen point c shows source c */
-    double ox = cx * (1 - inv), oy = cy * (1 - inv);
+/* Monitors (RandR 1.5). Only the monitor under the pointer is zoomed; the others are
+ * drawn live at 1x. With no monitor info the whole X screen counts as one monitor. */
+#define MAX_MON 16
+typedef struct { int x, y, w, h; } Rect;
+static Rect mons[MAX_MON];
+static int nmons;
 
-    XRenderColor black = {0, 0, 0, 0xffff};
-    XRenderFillRectangle(dpy, PictOpSrc, backpic, &black, 0, 0, SW, SH);
+static void load_monitors(void) {
+    nmons = 0;
+    int n = 0;
+    XRRMonitorInfo *mi = XRRGetMonitors(dpy, root, True, &n);
+    for (int i = 0; mi && i < n && nmons < MAX_MON; i++)
+        if (mi[i].width > 0 && mi[i].height > 0)
+            mons[nmons++] = (Rect){mi[i].x, mi[i].y, mi[i].width, mi[i].height};
+    if (mi) XRRFreeMonitors(mi);
+    if (nmons == 0) mons[nmons++] = (Rect){0, 0, SW, SH};
+}
+
+static void ensure_pic(Win *w) {
+    if (w->pic || !w->fmt) return;
+    w->pix = XCompositeNameWindowPixmap(dpy, w->id);
+    if (!w->pix) return;
+    w->pic = XRenderCreatePicture(dpy, w->pix, w->fmt, 0, NULL);
+    XRenderSetPictureFilter(dpy, w->pic, FilterNearest, NULL, 0);
+}
+
+/* Draw one monitor's area. Screen point p shows source c + (p - c)/z: the pixel under
+ * the pointer is the real one, and since c is inside the monitor the source never leaves
+ * it. z = 1 gives the identity (unzoomed monitors). */
+static void draw_monitor(const Rect *m, double z, int cx, int cy) {
+    double inv = 1.0 / z, ox = cx * (1 - inv), oy = cy * (1 - inv);
+    int mx1 = m->x + m->w, my1 = m->y + m->h;
 
     /* wallpaper (if any), then windows bottom to top. We never read the root window
      * itself: with the overlay up it would read back our own previous frame. */
@@ -157,33 +183,53 @@ static void draw(int cx, int cy) {
                          {0, XDoubleToFixed(inv), XDoubleToFixed(oy)},
                          {0, 0, XDoubleToFixed(1)}}};
         XRenderSetPictureTransform(dpy, wallpic, &t);
-        XRenderComposite(dpy, PictOpSrc, wallpic, None, backpic, 0, 0, 0, 0, 0, 0, SW, SH);
+        XRenderComposite(dpy, PictOpSrc, wallpic, None, backpic,
+                         m->x, m->y, 0, 0, m->x, m->y, m->w, m->h);
     }
-
     for (int i = 0; i < nwins; i++) {
         Win *w = &wins[i];
-        /* on-screen rect of this window after zoom; skip if not visible */
-        int dx0 = (int)((w->x - ox) * zoom), dy0 = (int)((w->y - oy) * zoom);
-        int dx1 = (int)((w->x + w->w - ox) * zoom) + 1, dy1 = (int)((w->y + w->h - oy) * zoom) + 1;
-        if (dx0 < 0) dx0 = 0;
-        if (dy0 < 0) dy0 = 0;
-        if (dx1 > SW) dx1 = SW;
-        if (dy1 > SH) dy1 = SH;
+        /* where this window lands after zoom, clipped to the monitor */
+        int dx0 = (int)floor((w->x - ox) * z), dy0 = (int)floor((w->y - oy) * z);
+        int dx1 = (int)ceil((w->x + w->w - ox) * z), dy1 = (int)ceil((w->y + w->h - oy) * z);
+        if (dx0 < m->x) dx0 = m->x;
+        if (dy0 < m->y) dy0 = m->y;
+        if (dx1 > mx1) dx1 = mx1;
+        if (dy1 > my1) dy1 = my1;
         if (dx0 >= dx1 || dy0 >= dy1) continue;
 
-        if (!w->pic) {
-            if (!w->fmt) continue;
-            w->pix = XCompositeNameWindowPixmap(dpy, w->id);
-            if (!w->pix) continue;
-            w->pic = XRenderCreatePicture(dpy, w->pix, w->fmt, 0, NULL);
-            XRenderSetPictureFilter(dpy, w->pic, FilterNearest, NULL, 0);
-        }
+        ensure_pic(w);
+        if (!w->pic) continue;
         XTransform wt = {{{XDoubleToFixed(inv), 0, XDoubleToFixed(ox - w->x)},
                           {0, XDoubleToFixed(inv), XDoubleToFixed(oy - w->y)},
                           {0, 0, XDoubleToFixed(1)}}};
         XRenderSetPictureTransform(dpy, w->pic, &wt);
         XRenderComposite(dpy, w->alpha ? PictOpOver : PictOpSrc, w->pic, None, backpic,
                          dx0, dy0, 0, 0, dx0, dy0, dx1 - dx0, dy1 - dy0);
+    }
+}
+
+/* The zoomed monitor is the smallest one containing the pointer: monitors can overlap
+ * (mirrored outputs, or a big virtual monitor around real ones). Everything else is
+ * drawn at 1x first, then the active monitor is drawn zoomed on top. */
+static void draw(int cx, int cy) {
+    const Rect *act = NULL;
+    for (int i = 0; i < nmons; i++) {
+        const Rect *m = &mons[i];
+        if (cx >= m->x && cx < m->x + m->w && cy >= m->y && cy < m->y + m->h &&
+            (!act || (long)m->w * m->h < (long)act->w * act->h))
+            act = m;
+    }
+    Rect screen = {0, 0, SW, SH};
+    int act_covers_screen = act && act->x <= 0 && act->y <= 0 &&
+                            act->x + act->w >= SW && act->y + act->h >= SH;
+    XRenderColor black = {0, 0, 0, 0xffff};
+    if (!act_covers_screen || zoom <= 1) {
+        XRenderFillRectangle(dpy, PictOpSrc, backpic, &black, 0, 0, SW, SH);
+        draw_monitor(&screen, 1.0, cx, cy);
+    }
+    if (act && zoom > 1) {
+        XRenderFillRectangle(dpy, PictOpSrc, backpic, &black, act->x, act->y, act->w, act->h);
+        draw_monitor(act, zoom, cx, cy);
     }
     XRenderComposite(dpy, PictOpSrc, backpic, None, cowpic, 0, 0, 0, 0, 0, 0, SW, SH);
     XFlush(dpy);
@@ -220,6 +266,7 @@ static void zoom_on(void) {
     if (!fmt) { fputs("i3-zoomer: no render format for default visual\n", stderr); zoom = 1; return; }
 
     xcheck();
+    load_monitors();
     wallpic = wallpaper_picture(fmt);
     backpix = XCreatePixmap(dpy, root, SW, SH, DefaultDepth(dpy, scr));
     backpic = XRenderCreatePicture(dpy, backpix, fmt, 0, NULL);

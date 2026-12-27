@@ -18,9 +18,14 @@ jobs:
       - name: Build with system libraries (Debian/Ubuntu)
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libx11-dev libxrender-dev libxi-dev libxcomposite-dev libxdamage-dev libxfixes-dev
+          sudo apt-get install -y --no-install-recommends libx11-dev libxrender-dev libxi-dev libxcomposite-dev libxdamage-dev libxfixes-dev libxrandr-dev
           make CFLAGS="-O2 -Wall -Wextra -Werror"
           ./i3-zoomer --version
+
+      - name: Multi-monitor test (Xvfb, two simulated monitors)
+        run: |
+          sudo apt-get install -y --no-install-recommends xvfb x11-xserver-utils xdotool imagemagick
+          tests/multimonitor.sh ./i3-zoomer
 
       - uses: cachix/install-nix-action@v31
         with:

@@ -3,6 +3,8 @@
 ## 0.3.0 (2026-12-27)
 - MIT license, Makefile with `install`, `--help` / `--version`.
 - Press `Esc` while zoomed to leave zoom.
+- Multi-monitor: only the monitor under the pointer zooms (RandR 1.5 monitors, overlap-safe); others stay live at 1×.
+- Headless multi-monitor test (`tests/multimonitor.sh`) run in CI.
 - Release binaries are built and published by GitHub Actions.
 - Renamed the program from `izoom` to `i3-zoomer` (binary, release asset and signals: `pkill -USR1 i3-zoomer`).
 - Removed the obsolete `izoom-toggle` script.
