@@ -1,5 +1,12 @@
 # i3-zoomer
 
+## DEMO
+
+
+https://github.com/user-attachments/assets/4e28f60f-c1ad-4106-87dc-7ec015e0c02b
+
+
+
 **Full-screen live pinch-to-zoom for Linux.** Pinch out on your touchpad and the whole screen zooms around the pointer, like on macOS. Pinch in and it goes back. On X11 it works with i3 and other window managers that don't come with a compositor. On Wayland it works with Hyprland, GNOME and KDE Plasma.
 
 - **Live:** videos, terminals and scrolling all keep updating while you're zoomed in.
